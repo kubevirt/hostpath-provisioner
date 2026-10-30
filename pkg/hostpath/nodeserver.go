@@ -17,6 +17,7 @@ package hostpath
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,11 +38,12 @@ const (
 	ephemeralSizeKey = "size"
 )
 
-// Replaced in tests so NodePublishVolume does not run host quota tools.
+// Tests can replace quota operations and the root-filesystem check.
 var (
-	applyVolumeQuota     = EnforceQuota
-	poolOnRootDisk       = checkVolumePathSharedWithOS
-	getProjectQuotaStats = projectQuotaStatsBytes
+	applyVolumeQuota = EnforceQuota
+	poolOnRootDisk   = checkVolumePathSharedWithOS
+	// ProjectQuotaStatsFunc can be replaced by tests that run without project quotas.
+	ProjectQuotaStatsFunc = projectQuotaStatsBytes
 )
 
 type hostPathNode struct {
@@ -157,7 +159,10 @@ func (hpn *hostPathNode) mountVolume(targetPath string, req *csi.NodePublishVolu
 		}
 		// Ephemeral volumes skip CreateVolume, so quota is applied here and defaults to on.
 		if err := hpn.enforceEphemeralQuota(path, volumeId, req.GetVolumeContext()); err != nil {
-			_ = os.RemoveAll(path)
+			// Use normal volume deletion so a partly applied quota is cleared too.
+			if cleanupErr := DeleteVolume(filepath.Dir(path), volumeId); cleanupErr != nil {
+				return errors.Join(err, fmt.Errorf("failed to clean up ephemeral volume %s after quota failure: %w", volumeId, cleanupErr))
+			}
 			klog.Errorf("unable to enforce quota for ephemeral volume: %s", err)
 			return err
 		}
@@ -166,20 +171,18 @@ func (hpn *hostPathNode) mountVolume(targetPath string, req *csi.NodePublishVolu
 	}
 
 	if err := mounter.Mount(path, targetPath, fsType, options); err != nil {
-		var errList strings.Builder
-		errList.WriteString(err.Error())
-		fileInfo, err := os.Stat(targetPath)
-		if err != nil {
-			errList.WriteString(err.Error())
+		mountErr := fmt.Errorf("failed to mount device %s at %s: %w", path, targetPath, err)
+		if _, statErr := os.Stat(targetPath); statErr != nil {
+			mountErr = errors.Join(mountErr, fmt.Errorf("failed to inspect mount target %s: %w", targetPath, statErr))
 		}
-		errList.WriteString(fmt.Sprintf("%v", fileInfo.Mode()))
 		if isEphemeralVolumeRequest(req) {
-			if rmErr := os.RemoveAll(path); rmErr != nil && !os.IsNotExist(rmErr) {
-				errList.WriteString(fmt.Sprintf(" :%s", rmErr.Error()))
+			// A mount failure must release the ephemeral volume's quota as well.
+			if cleanupErr := DeleteVolume(filepath.Dir(path), volumeId); cleanupErr != nil {
+				return errors.Join(mountErr, fmt.Errorf("failed to clean up ephemeral volume %s after mount failure: %w", volumeId, cleanupErr))
 			}
 		}
 
-		return fmt.Errorf("failed to mount device: %s at %s: %s", path, targetPath, errList.String())
+		return mountErr
 	}
 	return nil
 }
@@ -385,7 +388,7 @@ func (hpn *hostPathNode) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGe
 	// configured pools. When it has a project quota, report that limit and usage.
 	if volPath, ok := hpn.volumeBackingPath(req.GetVolumeId()); ok &&
 		!poolOnRootDisk(filepath.Dir(volPath)) {
-		quotaUsed, quotaHardLimit, err := getProjectQuotaStats(volPath)
+		quotaUsed, quotaHardLimit, err := ProjectQuotaStatsFunc(volPath)
 		if err != nil {
 			return nil, fmt.Errorf("get project quota stats for volume %s: %w", req.GetVolumeId(), err)
 		}

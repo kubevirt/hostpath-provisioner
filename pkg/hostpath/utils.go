@@ -119,11 +119,31 @@ func DeleteVolume(base, volID string) error {
 	klog.V(4).Infof("starting to delete hostpath volume: %s", volID)
 
 	path := filepath.Join(base, volID)
-	if err := removeProjectID(path); err != nil {
-		return err
+	poolPath := filepath.Dir(path)
+	poolLock := storagePoolLock(poolPath)
+	poolLock.Lock()
+	defer poolLock.Unlock()
+
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to inspect volume %s before deletion: %w", volID, err)
 	}
-	if err := os.RemoveAll(path); err != nil && !os.IsNotExist(err) {
-		return err
+	if err == nil && !info.IsDir() {
+		return fmt.Errorf("refusing to delete volume %s: %s is not a directory", volID, path)
+	}
+	if err == nil {
+		id, err := projectIDForDeletion(path)
+		if err != nil {
+			return fmt.Errorf("failed to read volume %s project ID before deletion: %w", volID, err)
+		}
+		if id != 0 {
+			err = deleteQuotaVolume(path, poolPath, id)
+		} else {
+			err = os.RemoveAll(path)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to remove volume directory %s: %w", path, err)
+		}
 	}
 	metrics.DeleteHPPVolumeMetrics(volID)
 	klog.V(4).Infof("deleted hostpath volume: %s", volID)

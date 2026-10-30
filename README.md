@@ -33,6 +33,16 @@ Alternatively you can use the [hostpath-provisioner-operator](https://github.com
 
 ### Deployment in OpenShift
 In order to deploy the CSI driver in OpenShift you will need to supply the correct [SecurityContextConstraints](deploy/kubevirt-hostpath-security-constraints-csi.yaml). There is no need to relabel the directory you are creating the volumes in. The CSI driver will take care of that.
+
+### Project quotas
+
+For ext4 and XFS pools, the CSI driver reads and sets project quota limits through
+`quotactl_fd` on the mounted pool directory. It does not need the host's `/dev`
+directory or the `xfs_quota`, `quota`, and `setquota` commands for these operations.
+This requires Linux 5.14 or a kernel with `quotactl_fd` backported, plus the driver's
+existing privileged security context. The pool filesystem must have project
+quotas enabled; filesystem preparation is still handled by the operator's mounter.
+
 ## Overview legacy provisioner
 
 This is a special version of the kubernetes hostpath provisioner, it's a slightly modified version of the sig storage [example hostpath provisioner](https://github.com/kubernetes-sigs/sig-storage-lib-external-provisioner/tree/master/examples/hostpath-provisioner).

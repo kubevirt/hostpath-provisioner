@@ -106,7 +106,7 @@ func getPVStats(volumePath string) (available int64, capacity int64, used int64,
 // Pool usage is the sum of PVC reservations regardless of actual bytes written.
 func getPoolStats(poolPath string, reserveQuota bool) (available int64, capacity int64, used int64, inodes int64, inodesFree int64, inodesUsed int64, err error) {
 	available, capacity, used, inodes, inodesFree, inodesUsed, err = getPVStatsFunc(poolPath)
-	klog.Infof("pool stat: capacity: %d", capacity)
+	klog.V(3).Infof("pool stat: capacity: %d", capacity)
 	if err != nil || !reserveQuota || poolOnRootDisk(poolPath) {
 		return
 	}
@@ -120,7 +120,7 @@ func getPoolStats(poolPath string, reserveQuota bool) (available int64, capacity
 	if available < 0 {
 		available = 0
 	}
-	klog.Infof("pool stat: available: %d", available)
+	klog.V(3).Infof("pool stat: available: %d", available)
 	return
 }
 

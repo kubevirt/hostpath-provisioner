@@ -36,6 +36,14 @@ const (
 
 func TestMyDriver(t *testing.T) {
 	RegisterTestingT(t)
+	// The sanity container uses OverlayFS, which does not support our project quotas.
+	// A zero limit lets NodeGetVolumeStats use its normal filesystem stats.
+	originalQuotaStats := hostpath.ProjectQuotaStatsFunc
+	hostpath.ProjectQuotaStatsFunc = func(string) (int64, int64, error) {
+		return 0, 0, nil
+	}
+	t.Cleanup(func() { hostpath.ProjectQuotaStatsFunc = originalQuotaStats })
+
 	// Setup the full driver and its environment
 	tempDir, err := os.MkdirTemp(os.TempDir(), "csi-sanity")
 	Expect(err).ToNot(HaveOccurred())

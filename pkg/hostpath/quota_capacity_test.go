@@ -3,8 +3,6 @@ package hostpath
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -82,29 +80,5 @@ func TestQuotaPoolCapacityQueryError(t *testing.T) {
 	resp, err := controller.GetCapacity(context.Background(), &csi.GetCapacityRequest{Parameters: map[string]string{enforceQuotaParam: "true"}})
 	if err == nil || resp != nil {
 		t.Fatalf("capacity must fail when reservations cannot be read: %v, %v", resp, err)
-	}
-}
-
-func TestQuotaReportsConvertKiBToBytes(t *testing.T) {
-	for _, fsType := range []string{ext4, xfs} {
-		t.Run(fsType, func(t *testing.T) {
-			dir := t.TempDir()
-			binary := quotaBin
-			if fsType == xfs {
-				binary = xfsQuotaBin
-			}
-			script := "#!/bin/sh\nprintf '1001 2048 0 10240 -\\n'\n"
-			if err := os.WriteFile(filepath.Join(dir, binary), []byte(script), 0755); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-			used, hard, err := queryProjectQuotaBytes(1001, "/pool", fsType)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if used != 2*1024*1024 || hard != 10*1024*1024 {
-				t.Fatalf("quota bytes = (%d, %d), want 2Mi used and 10Mi hard limit", used, hard)
-			}
-		})
 	}
 }

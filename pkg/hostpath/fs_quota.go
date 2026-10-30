@@ -11,10 +11,8 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -24,7 +22,7 @@ import (
 )
 
 const (
-	maxProjectID = math.MaxInt32 // 2147483647; stays positive for quota tools
+	maxProjectID = math.MaxInt32 // 2147483647; keep the existing allocation range
 	minProjectID = 1             // 0 means "no project"
 )
 
@@ -37,13 +35,14 @@ const (
 	xfs  = "xfs"
 )
 
-// Linux binaries
 const (
-	xfsQuotaBin = "xfs_quota"
-	limitBin    = "limit"
-	chattrBin   = "chattr"
-	setquotaBin = "setquota"
-	quotaBin    = "quota"
+	// _IOR('X', 31, struct fsxattr) on 64-bit Linux. Not in this vendored x/sys.
+	fsIOCGetXattr = 0x801C581F
+	// _IOW('X', 32, struct fsxattr). Pair of fsIOCGetXattr.
+	fsIOCSetXattr = 0x401C5820
+
+	// New files created under this directory keep the same project ID.
+	fsXFlagProjInherit = 0x00000200
 )
 
 // fsxattr matches struct fsxattr in <linux/fs.h>. Field order and sizes must
@@ -64,22 +63,21 @@ type fsxattr struct {
 	Pad        [8]byte
 }
 
-const (
-	// _IOR('X', 31, struct fsxattr) on 64-bit Linux. Not in this vendored x/sys.
-	fsIOCGetXattr = 0x801C581F
-	// _IOW('X', 32, struct fsxattr). Pair of fsIOCGetXattr.
-	fsIOCSetXattr = 0x401C5820
-
-	// New files created under this directory keep the same project ID.
-	fsXFlagProjInherit = 0x00000200
+var (
+	storagePoolLocks sync.Map // map[string]*sync.Mutex
 )
+
+// Use one lock per pool to coordinate quota assignment and volume deletion.
+// Operations on different pools can run at the same time.
+func storagePoolLock(poolPath string) *sync.Mutex {
+	klog.V(4).Infof("getting storage pool lock for %s", poolPath)
+	key := filepath.Clean(poolPath)
+	lock, _ := storagePoolLocks.LoadOrStore(key, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
 
 // committedQuotaBytes is the sum of hard limits on immediate children of baseDir (aka each PVC).
 func committedQuotaBytes(baseDir string) (int64, error) {
-	mount, err := fileSystemMount(baseDir)
-	if err != nil {
-		return 0, fmt.Errorf("failed to find filesystem mount for pool %s: %w", baseDir, err)
-	}
 	fsType, err := getFilesystemType(baseDir)
 	if err != nil {
 		return 0, fmt.Errorf("failed to determine filesystem type for pool %s: %w", baseDir, err)
@@ -93,7 +91,7 @@ func committedQuotaBytes(baseDir string) (int64, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		limit, err := projectHardLimitBytes(filepath.Join(baseDir, entry.Name()), mount, fsType)
+		limit, err := projectHardLimitBytes(filepath.Join(baseDir, entry.Name()), baseDir, fsType)
 		if err != nil {
 			return 0, fmt.Errorf("failed to read quota limit for volume %s: %w", entry.Name(), err)
 		}
@@ -104,9 +102,7 @@ func committedQuotaBytes(baseDir string) (int64, error) {
 
 // projectHardLimitBytes returns the kernel hard limit for dir's project, in bytes.
 // The inode only stores the project ID (0 means no quota). The byte cap lives
-// in the filesystem quota table on mount, which is why this shells out.
-// Both xfs_quota report -b and quota -P report 1KiB blocks like setquota -P.
-// Not using quotactl(2): it wants the block device, which the CSI pod may not have.
+// in the filesystem quota table, which we read through a directory on that mount.
 func projectHardLimitBytes(dir, mount, fsType string) (int64, error) {
 	_, hard, err := projectUsageAndHardLimitBytes(dir, mount, fsType)
 	return hard, err
@@ -127,31 +123,9 @@ func projectUsageAndHardLimitBytes(dir, mount, fsType string) (int64, int64, err
 }
 
 func queryProjectQuotaBytes(id uint32, mount, fsType string) (int64, int64, error) {
-	idStr := strconv.FormatUint(uint64(id), 10)
 	switch fsType {
-	case xfs:
-		inner := fmt.Sprintf("report -p -b -N -L %s -U %s", idStr, idStr)
-		klog.Info("Inner report command", "innerReportCmd", inner)
-		out, err := exec.Command(xfsQuotaBin, "-x", "-c", inner, mount).CombinedOutput()
-		if err != nil {
-			return 0, 0, fmt.Errorf("failed to run %s for project %s on mount %s: %w (output: %q)", xfsQuotaBin, idStr, mount, err, out)
-		}
-		used, hard, err := parseQuotaUsageAndHardLimit(out)
-		if err != nil {
-			return 0, 0, fmt.Errorf("failed to parse %s output for project %s on mount %s: %w", xfsQuotaBin, idStr, mount, err)
-		}
-		return used * 1024, hard * 1024, nil
-	case ext4:
-		// -w: one line so fields[3] is hard limit. --filesystem=: mount is not a second project name.
-		out, err := exec.Command(quotaBin, "-P", "-v", "-w", "--filesystem="+mount, idStr).CombinedOutput()
-		if err != nil {
-			return 0, 0, fmt.Errorf("failed to run %s for project %s on mount %s: %w (output: %q)", quotaBin, idStr, mount, err, out)
-		}
-		usedKiB, hardKiB, err := parseQuotaUsageAndHardLimit(out)
-		if err != nil {
-			return 0, 0, fmt.Errorf("failed to parse %s output for project %s on mount %s: %w", quotaBin, idStr, mount, err)
-		}
-		return usedKiB * 1024, hardKiB * 1024, nil
+	case xfs, ext4:
+		return readProjectQuotaBytes(mount, id)
 	default:
 		return 0, 0, fmt.Errorf("failed to query project quota: unsupported filesystem %q", fsType)
 	}
@@ -178,36 +152,6 @@ func projectQuotaStatsBytes(dir string) (int64, int64, error) {
 	return used, hardLimit, nil
 }
 
-// last data line: id/device, used, soft, hard, ...
-func parseHardLimitField(out []byte) (int64, error) {
-	_, hard, err := parseQuotaUsageAndHardLimit(out)
-	return hard, err
-}
-
-// last data line: id/device, used, soft, hard, ...
-func parseQuotaUsageAndHardLimit(out []byte) (int64, int64, error) {
-	var fields []string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields = strings.Fields(line)
-	}
-	if len(fields) < 4 {
-		return 0, 0, fmt.Errorf("failed to parse quota output: expected a data row with at least 4 fields, got %q", out)
-	}
-	used, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to parse quota usage %q: %w", fields[1], err)
-	}
-	hard, err := strconv.ParseInt(fields[3], 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to parse quota hard limit %q: %w", fields[3], err)
-	}
-	return used, hard, nil
-}
-
 // helper to set project id at a given path
 func setProjectID(path string, projectID uint32) error {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -223,7 +167,15 @@ func setProjectID(path string, projectID uint32) error {
 		return fmt.Errorf("failed to read filesystem attributes for %s: %w", path, errno)
 	}
 	attr.Projid = projectID
-	attr.Xflags |= fsXFlagProjInherit
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return fmt.Errorf("failed to inspect %s: %w", path, err)
+	}
+	// Files get the project ID; only directories pass it on to new children.
+	attr.Xflags &^= fsXFlagProjInherit
+	if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
+		attr.Xflags |= fsXFlagProjInherit
+	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(fsIOCSetXattr), uintptr(unsafe.Pointer(&attr)))
 	if errno != 0 {
 		return fmt.Errorf("failed to set project ID %d for %s: %w", projectID, path, errno)
@@ -231,7 +183,30 @@ func setProjectID(path string, projectID uint32) error {
 	return nil
 }
 
-// getProjectID returns the project ID stored on the directory inode.
+// Apply the destination's ID to restored contents without following symlinks.
+func setRestoredProjectID(root string, projectID uint32) error {
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !entry.IsDir() && !entry.Type().IsRegular() {
+			return fmt.Errorf("unsupported restored file type at %s", path)
+		}
+		if err := setProjectID(path, projectID); err != nil {
+			return fmt.Errorf("failed to assign restored project %d at %s: %w", projectID, path, err)
+		}
+		return nil
+	})
+	if err == nil {
+		klog.Infof("assigned project ID to restored contents: volume=%s projectID=%d", root, projectID)
+	}
+	return err
+}
+
+// getProjectID returns the project ID stored on an inode.
 func getProjectID(path string) (uint32, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -248,48 +223,77 @@ func getProjectID(path string) (uint32, error) {
 	return attr.Projid, nil
 }
 
-// getNextProjectID returns the next project ID under baseDir by counting down.
-// No directories yet means maxProjectID. Otherwise it is one less than the
-// lowest ID already on a directory. 0 means "no project" and is never returned.
-func getNextProjectID(baseDir string) (uint32, error) {
-	var minID uint32
-	found := false
+// Other pool filesystems never receive project quotas from this driver.
+func projectIDForDeletion(path string) (uint32, error) {
+	var stat unix.Statfs_t
+	if err := unix.Statfs(path, &stat); err != nil {
+		return 0, err
+	}
+	if stat.Type != MagicExt4 && stat.Type != MagicXfs {
+		return 0, nil
+	}
+	return getProjectID(path)
+}
 
-	err := filepath.WalkDir(baseDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
+// Keep the directory and its ID until quota cleanup succeeds, so retries know
+// which quota to clear. The caller holds the pool lock to prevent ID reuse.
+func deleteQuotaVolume(path, poolPath string, id uint32) error {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(path, entry.Name())); err != nil {
 			return err
 		}
-		if !d.IsDir() {
-			return nil
+	}
+	if err := clearProjectQuota(poolPath, id); err != nil {
+		return fmt.Errorf("failed to clear quota for project %d in pool %s: %w", id, poolPath, err)
+	}
+	klog.Infof("cleared project quota limits: pool=%s projectID=%d", poolPath, id)
+	// Removing the last directory also removes its project ID attribute.
+	return os.Remove(path)
+}
+
+// Check only the pool and its immediate volume directories for used project IDs.
+// Workload subdirectories inherit the volume ID and do not need to be scanned.
+func getNextProjectID(baseDir string) (uint32, error) {
+	usedIDs := make(map[uint32]struct{})
+	poolID, err := getProjectID(baseDir)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read project ID for pool %s: %w", baseDir, err)
+	}
+	usedIDs[poolID] = struct{}{}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read pool %s for project IDs: %w", baseDir, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
 		}
+		path := filepath.Join(baseDir, entry.Name())
 		id, err := getProjectID(path)
 		if err != nil {
-			return fmt.Errorf("failed to read project ID for %s: %w", path, err)
+			return 0, fmt.Errorf("failed to read project ID for %s: %w", path, err)
 		}
-		if id == 0 {
-			return nil
-		}
-		if !found || id < minID {
-			minID = id
-			found = true
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("failed to scan pool %s for project IDs: %w", baseDir, err)
+		usedIDs[id] = struct{}{}
 	}
 
-	if !found {
-		return uint32(maxProjectID), nil
+	for candidate := uint32(maxProjectID); ; candidate-- {
+		if _, used := usedIDs[candidate]; !used {
+			return candidate, nil
+		}
+		if candidate == minProjectID {
+			break
+		}
 	}
-	if minID <= minProjectID {
-		return 0, fmt.Errorf("failed to allocate project ID: no free IDs in range [%d, %d]", minProjectID, maxProjectID)
-	}
-	return minID - 1, nil
+
+	return 0, fmt.Errorf("failed to allocate project ID: no free IDs in range [%d, %d]", minProjectID, maxProjectID)
 }
 
 // getFilesystemType looks at the disk under path and returns "ext4" or "xfs".
-// That tells us which quota tool to use later.
+// Only these filesystems support project quotas in this driver.
 func getFilesystemType(path string) (string, error) {
 	var stat unix.Statfs_t
 
@@ -308,22 +312,9 @@ func getFilesystemType(path string) (string, error) {
 	}
 }
 
-// assignProjectID records a new project ID for this volume, or returns the
-// one it already has if CreateVolume is retried.
-// It also refuses the create when the pool has already promised more bytes
-// than the disk can hold.
+// assignProjectID reuses or allocates a project ID and applies its quota limit.
+// New volumes are checked against the pool's committed capacity first.
 func assignProjectID(volPath, volID string, capacityBytes, poolCapacity int64) (uint32, error) {
-	_ = volID
-
-	// in case of CreateVolume retries
-	existingID, err := getProjectID(volPath)
-	if err != nil {
-		return 0, fmt.Errorf("failed to read existing project ID for volume %s: %w", volID, err)
-	}
-	if existingID != 0 {
-		return existingID, nil
-	}
-
 	// poolPath is the logical HPP directory containing sibling volumes. It is
 	// used to scan those directories and calculate committed capacity. Unlike
 	// fileSystemMount(volPath), it is not necessarily a mount point: the pool
@@ -331,24 +322,33 @@ func assignProjectID(volPath, volID string, capacityBytes, poolCapacity int64) (
 	// poolPath=/var/hpvolumes while fileSystemMount(volPath) returns "/").
 	poolPath := filepath.Dir(volPath)
 
-	committed, err := committedQuotaBytes(poolPath)
+	// locking pool path so race conditions are avoided
+	poolLock := storagePoolLock(poolPath)
+	poolLock.Lock()
+	defer poolLock.Unlock()
+
+	projectID, err := getProjectID(volPath)
 	if err != nil {
-		return 0, fmt.Errorf("failed to calculate committed quota for pool %s: %w", poolPath, err)
+		return 0, fmt.Errorf("failed to read existing project ID for volume %s: %w", volID, err)
 	}
-	if committed+capacityBytes > poolCapacity {
-		// This is a CreateVolume capacity rejection, not a filesystem write.
-		// Report the CSI ResourceExhausted status; actual writes that exceed a
-		// successfully configured project quota will receive filesystem ENOSPC.
-		return 0, status.Errorf(codes.ResourceExhausted,
-			"failed to reserve quota: committed %d + requested %d exceeds pool capacity %d", committed, capacityBytes, poolCapacity,
-		)
+	if projectID == 0 {
+		committed, err := committedQuotaBytes(poolPath)
+		if err != nil {
+			return 0, fmt.Errorf("failed to calculate committed quota for pool %s: %w", poolPath, err)
+		}
+		if committed+capacityBytes > poolCapacity {
+			return 0, status.Errorf(codes.ResourceExhausted,
+				"failed to reserve quota: committed %d + requested %d exceeds pool capacity %d", committed, capacityBytes, poolCapacity,
+			)
+		}
+
+		projectID, err = getNextProjectID(poolPath)
+		if err != nil {
+			return 0, fmt.Errorf("failed to allocate project ID for volume %s: %w", volID, err)
+		}
 	}
 
-	projectID, err := getNextProjectID(poolPath)
-	if err != nil {
-		return 0, fmt.Errorf("failed to allocate project ID for volume %s: %w", volID, err)
-	}
-
+	// Retry the quota setup even if an earlier attempt already assigned the ID.
 	fsType, err := getFilesystemType(volPath)
 	if err != nil {
 		return 0, fmt.Errorf("failed to determine filesystem type for volume %s: %w", volID, err)
@@ -369,19 +369,6 @@ func assignProjectID(volPath, volID string, capacityBytes, poolCapacity int64) (
 	return projectID, nil
 }
 
-// removeProjectId sets the projid at vol path to 0.
-// It does not clear the quota.
-// Called while the volume directory still exists, so we know the pool path.
-func removeProjectID(volPath string) error {
-	if err := setProjectID(volPath, 0); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to clear project ID for %s: %w", volPath, err)
-	}
-	return nil
-}
-
 // fileSystemMount returns the disk mount that contains path.
 // For /var/hpvolumes/pvc-abc that is often /var/hpvolumes, or / if the
 // pool is just a folder on the root disk. Quota limits are stored there.
@@ -396,63 +383,23 @@ func fileSystemMount(path string) (string, error) {
 	return infos[0].Target, nil
 }
 
-// setExt4ProjectQuota tags the PVC directory with projectID and sets a hard
-// block limit so writes past capacityBytes fail with ENOSPC inside the pod.
+// Set project IDs on directory inodes and limits in the filesystem quota table.
 func setExt4ProjectQuota(volPath string, projectID uint32, capacityBytes int64) error {
-	mount, err := fileSystemMount(volPath)
-	if err != nil {
-		return fmt.Errorf("failed to find filesystem mount for volume %s: %w", volPath, err)
-	}
-
-	// Tag this PVC directory with the project ID and inherit flag so new files
-	// stay in the same project. tune2fs is not used here: it enables project
-	// quotas on the whole filesystem (one-time mount/setup), not a per-volume limit.
-	out, err := exec.Command(chattrBin, "+P", volPath).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to run %s +P for volume %s: %w (output: %q)", chattrBin, volPath, err, out)
-	}
-
-	projectIDStr := strconv.FormatUint(uint64(projectID), 10)
-	out, err = exec.Command(chattrBin, "-p", projectIDStr, volPath).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to run %s -p %s for volume %s: %w (output: %q)", chattrBin, projectIDStr, volPath, err, out)
-	}
-
-	// setquota -P takes block limits in 1KiB units, not bytes. Round up so a
-	// request that is not a multiple of 1024 is not truncated below capacityBytes.
-	// repquota is not used: it only reports usage, it cannot set a hard limit.
-	capacityKiB := (capacityBytes + 1023) / 1024
-	out, err = exec.Command(setquotaBin, "-P", projectIDStr,
-		"0", strconv.FormatInt(capacityKiB, 10),
-		"0", "0",
-		mount,
-	).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to run %s for project %s on mount %s: %w (output: %q)", setquotaBin, projectIDStr, mount, err, out)
-	}
-
-	return nil
+	return setFilesystemProjectQuota(volPath, projectID, capacityBytes, ext4)
 }
 
-// setXfsProjectQuota does the same job as setExt4ProjectQuota, using xfs_quota.
-// "project -s" tags the PVC directory. "limit" sets the hard byte cap on the disk mount.
+// XFS supports the same quota commands as ext4 through quotactl_fd.
 func setXfsProjectQuota(volPath string, projectID uint32, capacityBytes int64) error {
-	mount, err := fileSystemMount(volPath)
-	if err != nil {
-		return fmt.Errorf("failed to find filesystem mount for volume %s: %w", volPath, err)
-	}
+	return setFilesystemProjectQuota(volPath, projectID, capacityBytes, xfs)
+}
 
-	projectCmd := fmt.Sprintf("project -s -p %s %d", volPath, projectID)
-	out, err := exec.Command(xfsQuotaBin, "-x", "-c", projectCmd, mount).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to assign XFS project %d to volume %s on mount %s: %w (output: %q)", projectID, volPath, mount, err, out)
+func setFilesystemProjectQuota(volPath string, projectID uint32, capacityBytes int64, fsType string) error {
+	// The ioctl tags the directory and makes new files inherit its project ID.
+	if err := setProjectID(volPath, projectID); err != nil {
+		return fmt.Errorf("failed to assign %s project ID %d to volume %s: %w", fsType, projectID, volPath, err)
 	}
-
-	limitCmd := fmt.Sprintf("%s -p bhard=%d %d", limitBin, capacityBytes, projectID)
-	out, err = exec.Command(xfsQuotaBin, "-x", "-c", limitCmd, mount).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to set XFS quota limit for project %d on mount %s: %w (output: %q)", projectID, mount, err, out)
+	if err := setProjectQuotaLimitBytes(volPath, projectID, capacityBytes); err != nil {
+		return fmt.Errorf("failed to set %s quota limit for project %d on volume %s: %w", fsType, projectID, volPath, err)
 	}
-
 	return nil
 }

@@ -19,6 +19,7 @@ package hostpath
 import (
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -128,7 +129,8 @@ func Test_DeleteVolume(t *testing.T) {
 		Expect(err).ToNot(HaveOccurred())
 	})
 	t.Run("invalidVolId", func(t *testing.T) {
-		err = DeleteVolume("/dev", "null")
+		Expect(os.WriteFile(filepath.Join(tempDir, "not-a-volume"), nil, 0600)).To(Succeed())
+		err = DeleteVolume(tempDir, "not-a-volume")
 		Expect(err).To(HaveOccurred())
 	})
 }

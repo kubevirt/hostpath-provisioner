@@ -18,62 +18,74 @@ package hostpath
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	. "github.com/onsi/gomega"
 )
 
-func TestRemoveProjectIDMissingPathIsIdempotent(t *testing.T) {
+func TestDeleteVolumeMissingPathIsIdempotent(t *testing.T) {
 	RegisterTestingT(t)
 
-	Expect(removeProjectID("/no/such/pvc-dir")).To(Succeed())
+	Expect(DeleteVolume(t.TempDir(), "missing-volume")).To(Succeed())
 }
 
-func TestParseHardLimitField(t *testing.T) {
+func TestDeleteVolumeRemovesContentsWithoutQuota(t *testing.T) {
 	RegisterTestingT(t)
-
-	tests := []struct {
-		name string
-		out  string
-		want int64
-	}{
-		{
-			name: "ignores headers and parses last data line",
-			out:  "Blocks quota limit grace\n# comment\n1001 12 0 2048 -\n",
-			want: 2048,
-		},
-		{
-			name: "parses xfs byte output",
-			out:  "Project ID 1001\n1001 4096 0 10485760 0\n",
-			want: 10485760,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := parseHardLimitField([]byte(test.out))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(got).To(Equal(test.want))
-		})
-	}
+	base := t.TempDir()
+	path := filepath.Join(base, "volume")
+	Expect(os.MkdirAll(filepath.Join(path, "nested"), 0755)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(path, "nested", "data"), []byte("contents"), 0600)).To(Succeed())
+	// Removing a volume must also work on filesystems without project quota support.
+	Expect(DeleteVolume(base, "volume")).To(Succeed())
+	_, err := os.Stat(path)
+	Expect(os.IsNotExist(err)).To(BeTrue())
 }
 
-func TestParseHardLimitFieldRejectsMalformedOutput(t *testing.T) {
+func TestDeleteVolumeRejectsNonDirectory(t *testing.T) {
 	RegisterTestingT(t)
-
-	_, err := parseHardLimitField([]byte("quota header only\n"))
-	Expect(err).To(HaveOccurred())
-}
-
-func TestRemoveProjectIDExistingUnsupportedFilesystem(t *testing.T) {
-	RegisterTestingT(t)
-
-	path, err := os.MkdirTemp("", "hpp-quota-dir")
+	base := t.TempDir()
+	path := filepath.Join(base, "file")
+	Expect(os.WriteFile(path, []byte("keep"), 0600)).To(Succeed())
+	// Reject other file types instead of treating them as volume directories.
+	Expect(DeleteVolume(base, "file")).ToNot(Succeed())
+	out, err := os.ReadFile(path)
 	Expect(err).ToNot(HaveOccurred())
-	defer os.RemoveAll(path)
+	Expect(string(out)).To(Equal("keep"))
+}
 
-	// Temporary test filesystems normally do not expose the fsxattr ioctl.
-	// A real ioctl error must be returned rather than silently reporting that
-	// the project ID was cleared.
-	Expect(removeProjectID(path)).To(HaveOccurred())
+// An inaccessible workload subdirectory must not affect allocation at the pool level.
+func TestGetNextProjectIDIgnoresWorkloadDirectories(t *testing.T) {
+	pool := t.TempDir()
+	volume := filepath.Join(pool, "volume")
+	nested := filepath.Join(volume, "private")
+	if err := os.MkdirAll(nested, 0755); err != nil {
+		t.Fatal(err)
+	}
+	poolID, err := getProjectID(pool)
+	if err != nil {
+		t.Skipf("test filesystem cannot read project IDs: %v", err)
+	}
+	volumeID, err := getProjectID(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nested, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(nested, 0755) })
+	if _, err := os.ReadDir(nested); err == nil {
+		t.Skip("test needs permissions that prevent reading the workload directory")
+	}
+	got, err := getNextProjectID(pool)
+	if err != nil {
+		t.Fatalf("allocation must not inspect workload directories: %v", err)
+	}
+	want := uint32(maxProjectID)
+	for want == poolID || want == volumeID {
+		want--
+	}
+	if got != want {
+		t.Fatalf("project ID=%d, want %d", got, want)
+	}
 }
