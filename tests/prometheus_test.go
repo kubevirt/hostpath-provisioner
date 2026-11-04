@@ -144,7 +144,7 @@ func TestPrometheusAlerts(t *testing.T) {
 	})
 
 	t.Run("HPPNotReady", func(t *testing.T) {
-		updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
+		updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
 			hpp.Spec.Workload.NodeSelector = map[string]string{"non-existing": "label"}
 		})
 
@@ -152,7 +152,7 @@ func TestPrometheusAlerts(t *testing.T) {
 
 		testPrometheusAlert("HPPNotReady", token, t)
 
-		updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
+		updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
 			hpp.Spec = *oldSpec
 		})
 
@@ -170,7 +170,7 @@ func TestPrometheusAlerts(t *testing.T) {
 	})
 
 	_ = scaleOperatorUp(k8sClient)
-	updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
+	updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
 		hpp.Spec = *oldSpec
 	})
 }

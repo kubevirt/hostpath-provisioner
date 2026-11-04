@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	extclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	hostpathprovisionerv1 "kubevirt.io/hostpath-provisioner-operator/pkg/apis/hostpathprovisioner/v1beta1"
 	hostpathprovisioner "kubevirt.io/hostpath-provisioner-operator/pkg/client/clientset/versioned"
 
@@ -254,9 +256,11 @@ func isLegacyHPPAvailable() bool {
 	return cr.Spec.PathConfig != nil
 }
 
-// updateHPPWithRetry updates a HostPathProvisioner with retry logic to handle conflicts
-func updateHPPWithRetry(hppClient *hostpathprovisioner.Clientset, name string, updateFunc func(*hostpathprovisionerv1.HostPathProvisioner)) {
-	gomega.Eventually(func() error {
+// Replace only the spec so operator status updates do not cause version conflicts.
+func updateHPPWithRetry(t *testing.T, hppClient *hostpathprovisioner.Clientset, name string, updateFunc func(*hostpathprovisionerv1.HostPathProvisioner)) {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	g.Eventually(func() error {
 		hpp, err := hppClient.HostpathprovisionerV1beta1().HostPathProvisioners().Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
 			return err
@@ -264,7 +268,12 @@ func updateHPPWithRetry(hppClient *hostpathprovisioner.Clientset, name string, u
 
 		updateFunc(hpp)
 
-		_, err = hppClient.HostpathprovisionerV1beta1().HostPathProvisioners().Update(context.TODO(), hpp, metav1.UpdateOptions{})
+		// Replacing the spec also removes temporary fields when restoring the old spec.
+		patch, err := json.Marshal([]map[string]interface{}{{"op": "replace", "path": "/spec", "value": hpp.Spec}})
+		if err != nil {
+			return err
+		}
+		_, err = hppClient.HostpathprovisionerV1beta1().HostPathProvisioners().Patch(context.TODO(), name, types.JSONPatchType, patch, metav1.PatchOptions{})
 		return err
 	}, 10*time.Second, 200*time.Millisecond).Should(gomega.Succeed())
 }
