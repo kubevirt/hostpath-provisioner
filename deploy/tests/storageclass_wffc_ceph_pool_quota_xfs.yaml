@@ -1,0 +1,30 @@
+# This backing class formats new Ceph pool PVCs as XFS; it never reformats existing PVCs.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rook-ceph-block-quota-xfs
+provisioner: rook-ceph.rbd.csi.ceph.com
+parameters:
+  clusterID: rook-ceph
+  pool: replicapool
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/fstype: xfs
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+---
+# Workload PVCs use HPP quotas inside the XFS pool created by the class above.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: hostpath-csi-quota-filesystem-xfs
+provisioner: kubevirt.io.hostpath-provisioner
+parameters:
+  enforceQuota: "true"
+  storagePool: filesystem-xfs
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer

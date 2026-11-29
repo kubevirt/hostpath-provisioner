@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	hostpathprovisionerv1 "kubevirt.io/hostpath-provisioner-operator/pkg/apis/hostpathprovisioner/v1beta1"
 )
 
 const remountDriverContainer = "hostpath-provisioner"
@@ -229,20 +230,59 @@ func poolBackingBindPath(ctx context.Context, t *testing.T, client *kubernetes.C
 	return ""
 }
 
+// Select by the actual node filesystem, since Filesystem volume mode alone does not
+// distinguish ext4 from XFS. Pin the first consumer to the node inspected here.
+func filesystemPoolForRemount(ctx context.Context, t *testing.T, client *kubernetes.Clientset, fsType string) (hostpathprovisionerv1.StoragePool, string) {
+	t.Helper()
+	hppClient, err := getHPPClient()
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	hppAPI := hppClient.HostpathprovisionerV1beta1().HostPathProvisioners()
+	hpp, err := hppAPI.Get(ctx, hppName, metav1.GetOptions{})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	for _, pool := range hpp.Spec.StoragePools {
+		if pool.PVCTemplate == nil || (pool.PVCTemplate.VolumeMode != nil &&
+			*pool.PVCTemplate.VolumeMode != corev1.PersistentVolumeFilesystem) {
+			continue
+		}
+		waitForMounters(hppAPI, ctx, pool.Name)
+		mounter := readyPoolRemountPod(ctx, t, client,
+			fmt.Sprintf("kubevirt.io.hostpath-provisioner/storagePool=%s-hpp", pool.Name), "")
+		// Pod readiness can precede the mounter's first successful quota setup.
+		var info poolRemountInfo
+		gomega.Eventually(func() error {
+			var err error
+			info, err = readPoolRemountInfo(mounter.Name, "mounter", filepath.Join(pool.Path, "csi"), true)
+			return err
+		}, 2*time.Minute, time.Second).Should(gomega.Succeed(), "pool %s must be mounted on the node", pool.Name)
+		t.Logf("pool %s on node %s has filesystem %s; looking for %s", pool.Name, mounter.Spec.NodeName, info.FSType, fsType)
+		if info.FSType == fsType {
+			return pool, mounter.Spec.NodeName
+		}
+	}
+	t.Skipf("requires a Filesystem pool mounted as %s; apply deploy/tests/hostpathprovisioner_ceph_ext4_xfs_pools_cr.yaml and storageclass_wffc_ceph_pool_quota_xfs.yaml", fsType)
+	return hostpathprovisionerv1.StoragePool{}, ""
+}
+
 // Run sequentially on a test cluster: remove either the final pool mount or its backing bind.
 // Only the final target must be available; no kubelet-path recovery is required.
-func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeMode, removeBackingBind bool) {
+func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeMode, removeBackingBind bool, fsType string) {
 	t.Helper()
 	gomega.RegisterTestingT(t)
 	ctx := context.Background()
 	client, err := getKubeClient()
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	pool := getStoragePoolsForModes(t, ctx, mode)[0]
+	var pool hostpathprovisionerv1.StoragePool
+	var firstNode string
+	if fsType != "" {
+		pool, firstNode = filesystemPoolForRemount(ctx, t, client, fsType)
+	} else {
+		pool = getStoragePoolsForModes(t, ctx, mode)[0]
+	}
 	waitForCSIDS(t, client, ctx)
 	volumeSize := resource.MustParse("64Mi")
 
 	// 1. Establish working provisioning and quota enforcement before removing a mount.
-	first := createPoolRemountConsumer(ctx, t, client, pool.Name, volumeSize, "")
+	first := createPoolRemountConsumer(ctx, t, client, pool.Name, volumeSize, firstNode)
 	verifyVolumeQuota(t, *first, volumeSize.Value())
 	mounter := readyPoolRemountPod(ctx, t, client,
 		fmt.Sprintf("kubevirt.io.hostpath-provisioner/storagePool=%s-hpp", pool.Name), first.Spec.NodeName)
@@ -256,6 +296,9 @@ func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeM
 	before, err := readPoolRemountInfo(mounter.Name, "mounter", target, true)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 	gomega.Expect(before.FSType).To(gomega.BeElementOf("ext4", "xfs"))
+	if fsType != "" {
+		gomega.Expect(before.FSType).To(gomega.Equal(fsType), "each subtest must exercise its named filesystem")
+	}
 	gomega.Expect(before.Root).To(gomega.Equal("/"), "use the full-filesystem Ceph pool fixtures for this test")
 	gomega.Expect(requirePoolRemountQuotaFlags(before)).To(gomega.Succeed())
 	csiBefore, err := readPoolRemountInfo(csiPod.Name, remountDriverContainer, csiTarget, false)
@@ -354,16 +397,24 @@ func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeM
 
 // The normal block-pool loop must remount its filesystem and continue enforcing PVC quotas.
 func TestBlockStoragePoolRemountKeepsQuota(t *testing.T) {
-	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeBlock, false)
+	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeBlock, false, "")
 }
 
-// The normal filesystem-pool loop must recreate its node bind and continue provisioning quotas.
+// Verify final-target remounting and quotas separately on actual ext4 and XFS pools.
 func TestFilesystemStoragePoolRemountKeepsQuota(t *testing.T) {
-	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem, false)
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem, false, fsType)
+		})
+	}
 }
 
 // Removing kubelet's backing bind must preserve the final node target and PVC quotas.
 // The removed bind is not restored by this test and need not be recreated by the mounter.
 func TestFilesystemStoragePoolBackingBindUnmountKeepsQuota(t *testing.T) {
-	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem, true)
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem, true, fsType)
+		})
+	}
 }
