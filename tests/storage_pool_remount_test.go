@@ -207,9 +207,31 @@ func createPoolRemountConsumer(ctx context.Context, t *testing.T, client *kubern
 	return waitForQuotaPVCConsumer(t, ctx, client, pod)
 }
 
-// Run sequentially on a test cluster: this briefly removes a node mount.
-// Check ordinary mounter behavior without requiring a global registry or recovery logs.
-func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeMode) {
+// Locate only this mounter's backing CSI PVC bind, never a workload PVC or global mount.
+// The caller verifies its filesystem identity before unmounting this path.
+func poolBackingBindPath(ctx context.Context, t *testing.T, client *kubernetes.Clientset, mounter *corev1.Pod) string {
+	t.Helper()
+	for _, volume := range mounter.Spec.Volumes {
+		if volume.Name != "data" || volume.PersistentVolumeClaim == nil {
+			continue
+		}
+		claim, err := client.CoreV1().PersistentVolumeClaims(mounter.Namespace).Get(ctx,
+			volume.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		gomega.Expect(claim.Status.Phase).To(gomega.Equal(corev1.ClaimBound))
+		gomega.Expect(claim.Spec.VolumeName).ToNot(gomega.BeEmpty())
+		path := filepath.Join("/var/lib/kubelet/pods", string(mounter.UID), "volumes",
+			"kubernetes.io~csi", claim.Spec.VolumeName, "mount")
+		t.Logf("backing PVC %s/%s uses kubelet bind %s", claim.Namespace, claim.Name, path)
+		return path
+	}
+	t.Fatal("filesystem pool mounter has no backing PVC")
+	return ""
+}
+
+// Run sequentially on a test cluster: remove either the final pool mount or its backing bind.
+// Only the final target must be available; no kubelet-path recovery is required.
+func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeMode, removeBackingBind bool) {
 	t.Helper()
 	gomega.RegisterTestingT(t)
 	ctx := context.Background()
@@ -256,11 +278,20 @@ func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeM
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 	gomega.Expect(out).To(gomega.Equal(marker))
 
-	// 3. The existing mounter loop recreates this final pool mount from its source.
-	// Kubelet's backing mounts stay intact; the mounter does not repair those paths.
-	t.Logf("unmounting HPP pool target on node %s: %s (%s, device %s)", first.Spec.NodeName, target, before.FSType, before.Device)
-	_, err = execPoolRemountCommand(mounter.Name, "mounter", true, "/usr/bin/umount", "--", target)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "the test must actually unmount %s", target)
+	// 3. Removing a backing bind must leave the final target usable. Removing the
+	// final target itself exercises the existing mounter loop's normal remount.
+	unmountPath := target
+	if removeBackingBind {
+		gomega.Expect(mode).To(gomega.Equal(corev1.PersistentVolumeFilesystem))
+		unmountPath = poolBackingBindPath(ctx, t, client, mounter)
+		backing, err := readPoolRemountInfo(mounter.Name, "mounter", unmountPath, true)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		gomega.Expect(poolRemountMatches(backing, before)).To(gomega.Succeed())
+	}
+	t.Logf("unmounting %s on node %s; HPP target %s must stay usable (%s, device %s)",
+		unmountPath, first.Spec.NodeName, target, before.FSType, before.Device)
+	_, err = execPoolRemountCommand(mounter.Name, "mounter", true, "/usr/bin/umount", "--", unmountPath)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "the test must actually unmount %s", unmountPath)
 	checkPoolAccess := func() error {
 		node, err := readPoolRemountInfo(mounter.Name, "mounter", target, true)
 		if err != nil {
@@ -283,11 +314,25 @@ func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeM
 		if contents != marker {
 			return fmt.Errorf("CSI pool view does not expose the original PVC data")
 		}
+		contents, err = execPoolRemountCommand(mounter.Name, "mounter", true, "/usr/bin/cat",
+			filepath.Join(target, pv.Spec.CSI.VolumeHandle, "remount-marker"))
+		if err != nil {
+			return err
+		}
+		if contents != marker {
+			return fmt.Errorf("node pool target does not expose the original PVC data")
+		}
 		return nil
 	}
-	gomega.Eventually(checkPoolAccess, 2*time.Minute, time.Second).Should(gomega.Succeed(),
-		"the mounter should restore the pool target and CSI visibility")
-	t.Logf("pool target %s returned with its original filesystem, quota flags, and data", target)
+	if removeBackingBind {
+		// The remaining binds must keep working even if kubelet's removed path stays absent.
+		gomega.Consistently(checkPoolAccess, 15*time.Second, 2*time.Second).Should(gomega.Succeed(),
+			"the node pool target and CSI view must remain usable after removing the backing bind")
+	} else {
+		gomega.Eventually(checkPoolAccess, 2*time.Minute, time.Second).Should(gomega.Succeed(),
+			"the mounter should restore the pool target and CSI visibility")
+	}
+	t.Logf("node pool target %s is mounted with its original filesystem, quota flags, and data", target)
 
 	// 4. Existing volumes must retain their data and hard limits after the unmount.
 	out, err = RunKubeCtlCommand("exec", "-n", first.Namespace, first.Name, "-c", "test-ctr", "--", "cat", "/mnt/storage/remount-marker")
@@ -300,17 +345,25 @@ func runStoragePoolRemountKeepsQuota(t *testing.T, mode corev1.PersistentVolumeM
 	second := createPoolRemountConsumer(ctx, t, client, pool.Name, volumeSize, first.Spec.NodeName)
 	gomega.Expect(second.Spec.NodeName).To(gomega.Equal(first.Spec.NodeName))
 	verifyVolumeQuota(t, *second, volumeSize.Value())
+	gomega.Expect(checkPoolAccess()).To(gomega.Succeed(), "the final pool target must still be mounted on the node")
 	expectPoolRemountPodUnchanged(ctx, t, client, mounter, "mounter")
 	expectPoolRemountPodUnchanged(ctx, t, client, csiPod, remountDriverContainer)
-	t.Logf("%s pool %s: data, existing quotas, and new PVC provisioning/quotas verified after remounting %s", mode, pool.Name, target)
+	t.Logf("%s pool %s: target %s, data, existing quotas, and new PVC quotas verified after unmounting %s",
+		mode, pool.Name, target, unmountPath)
 }
 
 // The normal block-pool loop must remount its filesystem and continue enforcing PVC quotas.
 func TestBlockStoragePoolRemountKeepsQuota(t *testing.T) {
-	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeBlock)
+	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeBlock, false)
 }
 
 // The normal filesystem-pool loop must recreate its node bind and continue provisioning quotas.
 func TestFilesystemStoragePoolRemountKeepsQuota(t *testing.T) {
-	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem)
+	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem, false)
+}
+
+// Removing kubelet's backing bind must preserve the final node target and PVC quotas.
+// The removed bind is not restored by this test and need not be recreated by the mounter.
+func TestFilesystemStoragePoolBackingBindUnmountKeepsQuota(t *testing.T) {
+	runStoragePoolRemountKeepsQuota(t, corev1.PersistentVolumeFilesystem, true)
 }
