@@ -856,8 +856,8 @@ func getStoragePoolsForModes(t *testing.T, ctx context.Context, modes ...corev1.
 	return pools
 }
 
-// Run sequentially: remove the target, the kubelet bind, then both, and check
-// that the node target exposes the original filesystem and file contents.
+// Remove the target and kubelet binds, then repeat the target unmount. The same
+// mounter must keep restoring the original filesystem, quota flags and data.
 func TestFilesystemStoragePoolUnmountPreservesData(t *testing.T) {
 	RegisterTestingT(t)
 	ctx := context.Background()
@@ -900,6 +900,15 @@ func TestFilesystemStoragePoolUnmountPreservesData(t *testing.T) {
 				return false, nil
 			}, 2*time.Minute, time.Second).Should(BeTrue())
 
+			// Save the container identity so a restart cannot make a broken remount look successful.
+			var originalMounter corev1.ContainerStatus
+			for _, status := range mounter.Status.ContainerStatuses {
+				if status.Name == "mounter" {
+					originalMounter = status
+				}
+			}
+			Expect(originalMounter.ContainerID).ToNot(BeEmpty())
+
 			// Enter the node's mount namespace; the container's /host view alone can be stale.
 			onNode := func(command ...string) (string, error) {
 				args := []string{"exec", "-n", hppNamespace, mounter.Name, "-c", "mounter", "--",
@@ -923,6 +932,9 @@ func TestFilesystemStoragePoolUnmountPreservesData(t *testing.T) {
 			if fields[2] != "ext4" && fields[2] != "xfs" {
 				t.Skipf("requires ext4 or XFS; pool %s uses %s", pool.Name, fields[2])
 			}
+			// Start with quotas enabled; comparing mount options later checks they survive each remount.
+			Expect(strings.Split(fields[3], ",")).To(Or(ContainElement("prjquota"), ContainElement("pquota")),
+				"the original pool must have project quotas enabled before testing remounts")
 
 			var claimName string
 			for _, volume := range mounter.Spec.Volumes {
@@ -956,7 +968,8 @@ func TestFilesystemStoragePoolUnmountPreservesData(t *testing.T) {
 				}
 			})
 
-			// Cases are cumulative: the kubelet bind may still be absent in the last case.
+			// Leave the kubelet bind removed between cases. The mounter must remember the
+			// backing device instead of needing that bind to find the filesystem again.
 			for _, tc := range []struct {
 				name  string
 				paths []string
@@ -964,6 +977,8 @@ func TestFilesystemStoragePoolUnmountPreservesData(t *testing.T) {
 				{"target", []string{target}},
 				{"kubelet", []string{kubeletPath}},
 				{"both", []string{kubeletPath, target}},
+				// A second target unmount checks that remounting keeps working on later loop iterations.
+				{"target-again", []string{target}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					RegisterTestingT(t)
@@ -978,6 +993,7 @@ for path do
 done`, "sh"}
 					_, err := onNode(append(args, tc.paths...)...)
 					Expect(err).ToNot(HaveOccurred())
+					// Only observe recovery here: the test must never mount the target itself.
 					Eventually(func() error {
 						current, err := mountInfo(target)
 						if err != nil {
@@ -995,9 +1011,221 @@ done`, "sh"}
 						}
 						return nil
 					}, 2*time.Minute, 2*time.Second).Should(Succeed(), "the final node target must be mounted with its original data")
-					t.Logf("target %s is mounted on node %s and its data is preserved", target, mounter.Spec.NodeName)
+
+					// The device is remembered in memory, so verify recovery used the same pod and
+					// container rather than relying on kubelet to rebuild mounts after a restart.
+					currentPod, err := client.CoreV1().Pods(hppNamespace).Get(ctx, mounter.Name, metav1.GetOptions{})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(currentPod.UID).To(Equal(mounter.UID))
+					var currentMounter corev1.ContainerStatus
+					for _, status := range currentPod.Status.ContainerStatuses {
+						if status.Name == "mounter" {
+							currentMounter = status
+						}
+					}
+					Expect(currentMounter.ContainerID).To(Equal(originalMounter.ContainerID), "remounting must not restart the mounter")
+					Expect(currentMounter.RestartCount).To(Equal(originalMounter.RestartCount))
+					t.Logf("target %s is mounted on node %s with its original data and quota flags; mounter did not restart", target, mounter.Spec.NodeName)
 				})
 			}
+		})
+	}
+	if !foundPool {
+		t.Skip("requires a PVC-backed Filesystem storage pool")
+	}
+}
+
+// Unmount staging and the kubelet bind, then wait for the mounter to restore staging.
+// Keep writing through an HPP PVC to check that recovery does not lose data.
+func TestFilesystemStoragePoolRestoresStagingAndPreservesWrites(t *testing.T) {
+	RegisterTestingT(t)
+	ctx := context.Background()
+	client, err := getKubeClient()
+	Expect(err).ToNot(HaveOccurred())
+	hppClient, err := getHPPClient()
+	Expect(err).ToNot(HaveOccurred())
+	hppAPI := hppClient.HostpathprovisionerV1beta1().HostPathProvisioners()
+	hpp, err := hppAPI.Get(ctx, hppName, metav1.GetOptions{})
+	Expect(err).ToNot(HaveOccurred())
+	foundPool := false
+	for _, pool := range hpp.Spec.StoragePools {
+		if pool.PVCTemplate == nil || (pool.PVCTemplate.VolumeMode != nil &&
+			*pool.PVCTemplate.VolumeMode != corev1.PersistentVolumeFilesystem) {
+			continue
+		}
+		foundPool = true
+		t.Run(pool.Name, func(t *testing.T) {
+			RegisterTestingT(t)
+			waitForMounters(hppAPI, ctx, pool.Name)
+			volumeSource := createQuotaVolumeSource(t, ctx, client, pool.Name, resource.MustParse("32Mi"), false)
+			pod, err := client.CoreV1().Pods(corev1.NamespaceDefault).Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "backing-unmount-"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "test-ctr", Image: "alpine:latest",
+						Command:      []string{"sh", "-c", "sleep 3600"},
+						VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/mnt/storage"}},
+					}},
+					Volumes: []corev1.Volume{{Name: "data", VolumeSource: volumeSource}},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			t.Cleanup(func() {
+				// Delete the application pod before its PVC is deleted.
+				err := client.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name,
+					metav1.DeleteOptions{GracePeriodSeconds: ptr.To(int64(0))})
+				Expect(err == nil || apierrors.IsNotFound(err)).To(BeTrue(), "delete consumer: %v", err)
+				Eventually(func() bool {
+					_, err := client.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+					return apierrors.IsNotFound(err)
+				}, 2*time.Minute, time.Second).Should(BeTrue())
+			})
+			pod = waitForQuotaPVCConsumer(t, ctx, client, pod)
+			consumerClaim, err := client.CoreV1().PersistentVolumeClaims(pod.Namespace).Get(ctx,
+				volumeSource.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			consumerPV, err := client.CoreV1().PersistentVolumes().Get(ctx, consumerClaim.Spec.VolumeName, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(consumerPV.Spec.CSI).ToNot(BeNil())
+
+			var mounter corev1.Pod
+			Eventually(func() (bool, error) {
+				pods, err := client.CoreV1().Pods(hppNamespace).List(ctx, metav1.ListOptions{
+					LabelSelector: fmt.Sprintf("kubevirt.io.hostpath-provisioner/storagePool=%s-hpp", pool.Name),
+					FieldSelector: "spec.nodeName=" + pod.Spec.NodeName,
+				})
+				if err != nil {
+					return false, err
+				}
+				for _, candidate := range pods.Items {
+					if candidate.DeletionTimestamp != nil {
+						continue
+					}
+					for _, condition := range candidate.Status.Conditions {
+						if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+							mounter = candidate
+							return true, nil
+						}
+					}
+				}
+				return false, nil
+			}, 2*time.Minute, time.Second).Should(BeTrue())
+			Expect(mounter.Status.ContainerStatuses).To(HaveLen(1))
+			originalContainer := mounter.Status.ContainerStatuses[0]
+			onNode := func(command ...string) (string, error) {
+				args := []string{"exec", "-n", hppNamespace, mounter.Name, "-c", "mounter", "--",
+					"/usr/bin/nsenter", "--mount=/host/proc/1/ns/mnt",
+					"--root=/host/proc/1/root", "--wd=/host/proc/1/root", "--"}
+				return RunKubeCtlCommand(append(args, command...)...)
+			}
+			target := filepath.Join(pool.Path, "csi")
+			mountInfo := func(path string) (string, error) {
+				return onNode("/usr/bin/findmnt", "-rn", "--mountpoint", path, "-o", "MAJ:MIN,FSROOT,FSTYPE,SOURCE")
+			}
+			original, err := mountInfo(target)
+			Expect(err).ToNot(HaveOccurred())
+			fields := strings.Fields(original)
+			Expect(fields).To(HaveLen(4))
+			if fields[2] != "ext4" && fields[2] != "xfs" {
+				t.Skipf("requires ext4 or XFS; pool %s uses %s", pool.Name, fields[2])
+			}
+			var backingClaim string
+			for _, volume := range mounter.Spec.Volumes {
+				if volume.Name == "data" && volume.PersistentVolumeClaim != nil {
+					backingClaim = volume.PersistentVolumeClaim.ClaimName
+				}
+			}
+			Expect(backingClaim).ToNot(BeEmpty())
+			claim, err := client.CoreV1().PersistentVolumeClaims(hppNamespace).Get(ctx, backingClaim, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(claim.Spec.VolumeName).ToNot(BeEmpty())
+			kubeletPath := filepath.Join("/var/lib/kubelet/pods", string(mounter.UID), "volumes",
+				"kubernetes.io~csi", claim.Spec.VolumeName, "mount")
+
+			// Find the CSI staging path for this pool's device.
+			// Use spaces between paths because the kubectl helper removes line breaks.
+			paths, err := onNode("/bin/sh", "-ec", `/usr/bin/findmnt -rn -S "$1" -o TARGET | tr '\n' ' '`, "sh", fields[3])
+			Expect(err).ToNot(HaveOccurred())
+			var stagingPaths []string
+			for _, path := range strings.Fields(paths) {
+				if strings.HasPrefix(path, "/var/lib/kubelet/plugins/kubernetes.io/csi/") && strings.Contains(path, "/globalmount") {
+					stagingPaths = append(stagingPaths, path)
+				}
+			}
+			Expect(stagingPaths).To(HaveLen(1), "expected a unique CSI staging mount for pool %s", pool.Name)
+			stagingPath := stagingPaths[0]
+			// An earlier unmount test may have already removed the kubelet bind.
+			// findmnt -T then returns its parent mount instead of the bind itself.
+			kubeletTarget, err := onNode("/usr/bin/findmnt", "-rn", "-T", kubeletPath, "-o", "TARGET")
+			Expect(err).ToNot(HaveOccurred())
+			pathsToUnmount := []string{stagingPath}
+			if strings.TrimSpace(kubeletTarget) == kubeletPath {
+				pathsToUnmount = []string{kubeletPath, stagingPath}
+			} else {
+				t.Logf("kubelet bind %s is already unmounted; testing staging recovery", kubeletPath)
+			}
+			for _, path := range pathsToUnmount {
+				info, err := mountInfo(path)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(info).To(Equal(original), "refusing to unmount a path that does not expose this pool: %s", path)
+			}
+			stagingSettings, err := onNode("/usr/bin/findmnt", "-rn", "--mountpoint", stagingPath, "-o", "OPTIONS,PROPAGATION")
+			Expect(err).ToNot(HaveOccurred())
+
+			consumer := func(script string) (string, error) {
+				return RunKubeCtlCommand("exec", "-n", pod.Namespace, pod.Name, "-c", "test-ctr", "--", "sh", "-ec", script)
+			}
+			_, err = consumer(`printf 'before|' > /mnt/storage/marker; sync /mnt/storage/marker`)
+			Expect(err).ToNot(HaveOccurred())
+			t.Logf("pool=%s filesystem=%s node=%s mounter=%s; leaving target %s mounted, removing kubelet=%s and staging=%s",
+				pool.Name, fields[2], pod.Spec.NodeName, mounter.Name, target, kubeletPath, stagingPath)
+			for _, path := range pathsToUnmount {
+				_, err = onNode("/usr/bin/umount", "--", path)
+				Expect(err).ToNot(HaveOccurred())
+			}
+
+			// Let the mounter restore staging. The test must never mount it itself.
+			for attempt := 1; attempt <= 3; attempt++ {
+				if attempt > 1 {
+					// Remove staging again to check that recovery keeps working on later loops.
+					_, err = onNode("/usr/bin/umount", "--", stagingPath)
+					Expect(err).ToNot(HaveOccurred())
+				}
+				Eventually(func() (string, error) {
+					return mountInfo(stagingPath)
+				}, time.Minute, time.Second).Should(Equal(original), "the mounter must restore the original pool at staging")
+				settings, err := onNode("/usr/bin/findmnt", "-rn", "--mountpoint", stagingPath, "-o", "OPTIONS,PROPAGATION")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(settings).To(Equal(stagingSettings), "staging must keep its mount options and propagation mode")
+				current, err := mountInfo(target)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(current).To(Equal(original), "the original pool must remain mounted at the target")
+				out, err := consumer(`
+test "$(cut -d '|' -f 1 /mnt/storage/marker)" = before
+printf 'after|' >> /mnt/storage/marker
+dd if=/dev/urandom of=/mnt/storage/write-test bs=1M count=1 conv=fsync
+test "$(wc -c < /mnt/storage/write-test)" -eq 1048576
+sync /mnt/storage/marker
+cat /mnt/storage/marker`)
+				Expect(err).ToNot(HaveOccurred(), "consumer must still write and read after staging recovery")
+				Expect(out).To(Equal("before|" + strings.Repeat("after|", attempt)))
+				// The node target should show the same new data as the application pod.
+				nodeData, err := onNode("/usr/bin/cat", "--", filepath.Join(target, consumerPV.Spec.CSI.VolumeHandle, "marker"))
+				Expect(err).ToNot(HaveOccurred())
+				Expect(nodeData).To(Equal(out))
+				t.Logf("staging recovery and write/read %d/3 succeeded through PVC %s/%s: %q",
+					attempt, pod.Namespace, volumeSource.PersistentVolumeClaim.ClaimName, out)
+				if attempt < 3 {
+					time.Sleep(2 * time.Second)
+				}
+			}
+			// A container restart must not be what repaired staging.
+			currentMounter, err := client.CoreV1().Pods(hppNamespace).Get(ctx, mounter.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(currentMounter.UID).To(Equal(mounter.UID))
+			Expect(currentMounter.Status.ContainerStatuses).To(HaveLen(1))
+			Expect(currentMounter.Status.ContainerStatuses[0].ContainerID).To(Equal(originalContainer.ContainerID))
+			Expect(currentMounter.Status.ContainerStatuses[0].RestartCount).To(Equal(originalContainer.RestartCount))
 		})
 	}
 	if !foundPool {
