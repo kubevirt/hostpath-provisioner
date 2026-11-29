@@ -323,8 +323,10 @@ cat /tmp/quota-write.err
 `, "sh", fmt.Sprintf("%d", aboveLimitMiB),
 	)
 	Expect(err).ToNot(HaveOccurred(), "quota verification failed in pod %s: %s", pod.Name, out)
+	// Filesystems and dd builds use different messages when the quota rejects a write.
 	Expect(out).To(Or(
 		ContainSubstring("Disk quota exceeded"),
+		ContainSubstring("Quota exceeded"),
 		ContainSubstring("No space left on device"),
 	), "expected a quota or space error for a write above the volume limit")
 }
