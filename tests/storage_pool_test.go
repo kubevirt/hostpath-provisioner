@@ -856,6 +856,155 @@ func getStoragePoolsForModes(t *testing.T, ctx context.Context, modes ...corev1.
 	return pools
 }
 
+// Run sequentially: remove the target, the kubelet bind, then both, and check
+// that the node target exposes the original filesystem and file contents.
+func TestFilesystemStoragePoolUnmountPreservesData(t *testing.T) {
+	RegisterTestingT(t)
+	ctx := context.Background()
+	client, err := getKubeClient()
+	Expect(err).ToNot(HaveOccurred())
+	hppClient, err := getHPPClient()
+	Expect(err).ToNot(HaveOccurred())
+	hppAPI := hppClient.HostpathprovisionerV1beta1().HostPathProvisioners()
+	hpp, err := hppAPI.Get(ctx, hppName, metav1.GetOptions{})
+	Expect(err).ToNot(HaveOccurred())
+	foundPool := false
+	for _, pool := range hpp.Spec.StoragePools {
+		if pool.PVCTemplate == nil || (pool.PVCTemplate.VolumeMode != nil &&
+			*pool.PVCTemplate.VolumeMode != corev1.PersistentVolumeFilesystem) {
+			continue
+		}
+		foundPool = true
+		t.Run(pool.Name, func(t *testing.T) {
+			RegisterTestingT(t)
+			waitForMounters(hppAPI, ctx, pool.Name)
+			var mounter corev1.Pod
+			Eventually(func() (bool, error) {
+				pods, err := client.CoreV1().Pods(hppNamespace).List(ctx, metav1.ListOptions{
+					LabelSelector: fmt.Sprintf("kubevirt.io.hostpath-provisioner/storagePool=%s-hpp", pool.Name),
+				})
+				if err != nil {
+					return false, err
+				}
+				for _, pod := range pods.Items {
+					if pod.DeletionTimestamp != nil {
+						continue
+					}
+					for _, condition := range pod.Status.Conditions {
+						if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+							mounter = pod
+							return true, nil
+						}
+					}
+				}
+				return false, nil
+			}, 2*time.Minute, time.Second).Should(BeTrue())
+
+			// Enter the node's mount namespace; the container's /host view alone can be stale.
+			onNode := func(command ...string) (string, error) {
+				args := []string{"exec", "-n", hppNamespace, mounter.Name, "-c", "mounter", "--",
+					"/usr/bin/nsenter", "--mount=/host/proc/1/ns/mnt",
+					"--root=/host/proc/1/root", "--wd=/host/proc/1/root", "--"}
+				return RunKubeCtlCommand(append(args, command...)...)
+			}
+			target := filepath.Join(pool.Path, "csi")
+			mountInfo := func(path string) (string, error) {
+				return onNode("/usr/bin/findmnt", "-rn", "--mountpoint", path,
+					"-o", "MAJ:MIN,FSROOT,FSTYPE,OPTIONS")
+			}
+			var original string
+			Eventually(func() error {
+				var err error
+				original, err = mountInfo(target)
+				return err
+			}, 2*time.Minute, time.Second).Should(Succeed())
+			fields := strings.Fields(original)
+			Expect(len(fields)).To(BeNumerically(">=", 4))
+			if fields[2] != "ext4" && fields[2] != "xfs" {
+				t.Skipf("requires ext4 or XFS; pool %s uses %s", pool.Name, fields[2])
+			}
+
+			var claimName string
+			for _, volume := range mounter.Spec.Volumes {
+				if volume.Name == "data" && volume.PersistentVolumeClaim != nil {
+					claimName = volume.PersistentVolumeClaim.ClaimName
+				}
+			}
+			Expect(claimName).ToNot(BeEmpty())
+			claim, err := client.CoreV1().PersistentVolumeClaims(hppNamespace).Get(ctx, claimName, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(claim.Spec.VolumeName).ToNot(BeEmpty())
+			kubeletPath := filepath.Join("/var/lib/kubelet/pods", string(mounter.UID), "volumes",
+				"kubernetes.io~csi", claim.Spec.VolumeName, "mount")
+			backing, err := mountInfo(kubeletPath)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(backing).To(Equal(original), "the selected kubelet bind must expose this pool")
+
+			marker := filepath.Join(target, ".hpp-unmount-"+string(mounter.UID))
+			contents := "preserve-" + string(mounter.UID)
+			_, err = onNode("/bin/sh", "-ec", `printf '%s' "$2" > "$1"; sync "$1"`, "sh", marker, contents)
+			Expect(err).ToNot(HaveOccurred())
+			t.Cleanup(func() {
+				// Never remove a file through an unavailable or different pool mount.
+				if current, err := mountInfo(target); err == nil && current == original {
+					_, err = onNode("/usr/bin/rm", "--", marker)
+					if err != nil {
+						t.Errorf("failed to remove marker %s: %v", marker, err)
+					}
+				} else {
+					t.Logf("leaving marker %s because the original pool target is unavailable", marker)
+				}
+			})
+
+			// Cases are cumulative: the kubelet bind may still be absent in the last case.
+			for _, tc := range []struct {
+				name  string
+				paths []string
+			}{
+				{"target", []string{target}},
+				{"kubelet", []string{kubeletPath}},
+				{"both", []string{kubeletPath, target}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					RegisterTestingT(t)
+					t.Logf("pool=%s filesystem=%s node=%s unmount=%v; expecting target %s and its data", pool.Name, fields[2], mounter.Spec.NodeName, tc.paths, target)
+					args := []string{"/bin/sh", "-ec", `
+for path do
+    if /usr/bin/findmnt -rn --mountpoint "$path" >/dev/null; then
+        /usr/bin/umount -- "$path"
+    else
+        test "$?" -eq 1
+    fi
+done`, "sh"}
+					_, err := onNode(append(args, tc.paths...)...)
+					Expect(err).ToNot(HaveOccurred())
+					Eventually(func() error {
+						current, err := mountInfo(target)
+						if err != nil {
+							return err
+						}
+						if current != original {
+							return fmt.Errorf("target %s mounts %q; expected %q", target, current, original)
+						}
+						data, err := onNode("/usr/bin/cat", "--", marker)
+						if err != nil {
+							return err
+						}
+						if data != contents {
+							return fmt.Errorf("data at %s changed: got %q", marker, data)
+						}
+						return nil
+					}, 2*time.Minute, 2*time.Second).Should(Succeed(), "the final node target must be mounted with its original data")
+					t.Logf("target %s is mounted on node %s and its data is preserved", target, mounter.Spec.NodeName)
+				})
+			}
+		})
+	}
+	if !foundPool {
+		t.Skip("requires a PVC-backed Filesystem storage pool")
+	}
+}
+
 // These tests use configured HPP pools and their deployed quota StorageClasses.
 // They must run sequentially with tests that modify the HPP CR. The mixed-pool fixture is
 // deploy/tests/hostpathprovisioner_ceph_mixed_pools_cr.yaml.
