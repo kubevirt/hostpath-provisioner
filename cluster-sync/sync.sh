@@ -72,24 +72,9 @@ spec:
     useNamingPrefix: false
 EOF
   _kubectl apply -f https://raw.githubusercontent.com/kubevirt/hostpath-provisioner-operator/$UPGRADE_FROM/deploy/storageclass-wffc-legacy.yaml
-  #Wait for it to be available.
+  # Wait until this release is serving. Its status version is the string baked into the image,
+  # which is not necessarily the same as the $UPGRADE_FROM tag.
   _kubectl wait hostpathprovisioners.hostpathprovisioner.kubevirt.io/hostpath-provisioner --for=condition=Available --timeout=480s
-
-  retry_counter=0
-  while [[ $retry_counter -lt 10 ]] && [ "$observed_version" != "$UPGRADE_FROM" ]; do
-    observed_version=`_kubectl get Hostpathprovisioner -o=jsonpath='{.items[*].status.observedVersion}{"\n"}'`
-    target_version=`_kubectl get Hostpathprovisioner -o=jsonpath='{.items[*].status.targetVersion}{"\n"}'`
-    operator_version=`_kubectl get Hostpathprovisioner -o=jsonpath='{.items[*].status.operatorVersion}{"\n"}'`
-    echo "observedVersion: $observed_version, operatorVersion: $operator_version, targetVersion: $target_version"
-    retry_counter=$((retry_counter + 1))
-  sleep 5
-  done
-  if [ $retry_counter -eq 10 ]; then
-	echo "Unable to deploy to version $UPGRADE_FROM"
-	hpp_obj=$(_kubectl get Hostpathprovisioner -o yaml)
-	echo $hpp_obj
-	exit 1
-  fi
 
 fi
 
