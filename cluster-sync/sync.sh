@@ -34,6 +34,31 @@ DOCKER_REPO=${registry} make manifest manifest-push
 
 if [ ! -z $UPGRADE_FROM ]; then
   _kubectl apply -f https://github.com/kubevirt/hostpath-provisioner-operator/releases/download/$UPGRADE_FROM/namespace.yaml
+  # v0.26.0 operator mounts the webhook serving cert. cert-manager must create that secret before the operator starts.
+  _kubectl apply -f "${CERT_MANAGER_MANIFEST_URL}"
+  _kubectl wait --for=condition=available -n cert-manager --timeout=180s --all deployments
+  cat <<EOF | _kubectl apply -f -
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned-issuer
+  namespace: ${HPP_NAMESPACE}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: hostpath-provisioner-operator-webhook-service-cert
+  namespace: ${HPP_NAMESPACE}
+spec:
+  secretName: hostpath-provisioner-operator-webhook-service-cert
+  dnsNames:
+  - hostpath-provisioner-operator-webhook-service.${HPP_NAMESPACE}.svc
+  issuerRef:
+    name: selfsigned-issuer
+EOF
+  wait_for_operator_webhook "${HPP_NAMESPACE}"
   _kubectl apply -f https://github.com/kubevirt/hostpath-provisioner-operator/releases/download/$UPGRADE_FROM/operator.yaml -n ${HPP_NAMESPACE}
   cat <<EOF | _kubectl apply -f -
 apiVersion: hostpathprovisioner.kubevirt.io/v1beta1
@@ -46,25 +71,10 @@ spec:
     path: "/var/hpvolumes"
     useNamingPrefix: false
 EOF
-  _kubectl apply -f https://raw.githubusercontent.com/kubevirt/hostpath-provisioner-operator/$UPGRADE_FROM/deploy/storageclass-wffc.yaml
-  #Wait for it to be available.
+  _kubectl apply -f https://raw.githubusercontent.com/kubevirt/hostpath-provisioner-operator/$UPGRADE_FROM/deploy/storageclass-wffc-legacy.yaml
+  # Wait until this release is serving. Its status version is the string baked into the image,
+  # which is not necessarily the same as the $UPGRADE_FROM tag.
   _kubectl wait hostpathprovisioners.hostpathprovisioner.kubevirt.io/hostpath-provisioner --for=condition=Available --timeout=480s
-
-  retry_counter=0
-  while [[ $retry_counter -lt 10 ]] && [ "$observed_version" != "$UPGRADE_FROM" ]; do
-    observed_version=`_kubectl get Hostpathprovisioner -o=jsonpath='{.items[*].status.observedVersion}{"\n"}'`
-    target_version=`_kubectl get Hostpathprovisioner -o=jsonpath='{.items[*].status.targetVersion}{"\n"}'`
-    operator_version=`_kubectl get Hostpathprovisioner -o=jsonpath='{.items[*].status.operatorVersion}{"\n"}'`
-    echo "observedVersion: $observed_version, operatorVersion: $operator_version, targetVersion: $target_version"
-    retry_counter=$((retry_counter + 1))
-  sleep 5
-  done
-  if [ $retry_counter -eq 10 ]; then
-	echo "Unable to deploy to version $UPGRADE_FROM"
-	hpp_obj=$(_kubectl get Hostpathprovisioner -o yaml)
-	echo $hpp_obj
-	exit 1
-  fi
 
 fi
 

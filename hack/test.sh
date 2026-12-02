@@ -41,11 +41,14 @@ else
 fi
 
 go install gotest.tools/gotestsum@latest
-#export UPGRADE_FROM=$(curl -s https://github.com/kubevirt/hostpath-provisioner-operator/releases/latest | grep -o "v[0-9]\.[0-9]*\.[0-9]*")
-#The upgrade from code path doesn't setup the webhook and cert-manager, only the code after the upgrade does. This is a critical test so we want
-#to fix the version to 0.10.0.
-export UPGRADE_FROM=v0.10.0
-echo "Upgrading from verions: $UPGRADE_FROM"
+# v0.10.0 images are amd64-only. Skip the upgrade on s390x.
+# Other architectures upgrade from a recent multi-arch release.
+if [ "$(uname -m)" = "s390x" ]; then
+  unset UPGRADE_FROM
+else
+  export UPGRADE_FROM=v0.26.0
+  echo "Upgrading from version: $UPGRADE_FROM"
+fi
 
 make cluster-sync
 make test-functional
