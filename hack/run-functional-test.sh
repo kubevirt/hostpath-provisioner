@@ -18,4 +18,5 @@ script_dir="$(cd "$(dirname "$0")" && pwd -P)"
 
 echo "** $KUBEVIRT_PROVIDER **"
 go version
-gotestsum --format short-verbose --junitfile ${ARTIFACTS_PATH}/junit.functest.xml -- ./tests/... -kubeconfig="$PWD/_ci-configs/${KUBEVIRT_PROVIDER}/.kubeconfig"
+# The whole package shares this limit, including alert waits and pool recovery tests.
+gotestsum --format short-verbose --junitfile ${ARTIFACTS_PATH}/junit.functest.xml -- ./tests/... -timeout="${FUNCTIONAL_TEST_TIMEOUT:-30m}" -kubeconfig="$PWD/_ci-configs/${KUBEVIRT_PROVIDER}/.kubeconfig"
