@@ -19,6 +19,7 @@ package hostpath
 import (
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -128,7 +129,8 @@ func Test_DeleteVolume(t *testing.T) {
 		Expect(err).ToNot(HaveOccurred())
 	})
 	t.Run("invalidVolId", func(t *testing.T) {
-		err = DeleteVolume("/dev", "null")
+		Expect(os.WriteFile(filepath.Join(tempDir, "not-a-volume"), nil, 0600)).To(Succeed())
+		err = DeleteVolume(tempDir, "not-a-volume")
 		Expect(err).To(HaveOccurred())
 	})
 }
@@ -163,6 +165,28 @@ func Test_extractDeviceFromMountInfoSource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := extractDeviceFromMountInfoSource(tt.args.source)
 			Expect(got).To(Equal(tt.want))
+		})
+	}
+}
+
+func TestShouldEnforceQuota(t *testing.T) {
+	RegisterTestingT(t)
+
+	tests := []struct {
+		name   string
+		params map[string]string
+		want   bool
+	}{
+		{name: "explicit true", params: map[string]string{enforceQuotaParam: "true"}, want: true},
+		{name: "explicit false", params: map[string]string{enforceQuotaParam: "false"}, want: false},
+		{name: "missing parameter", params: map[string]string{}, want: false},
+		{name: "unrelated parameters", params: map[string]string{"storagePool": "default"}, want: false},
+		{name: "case sensitive", params: map[string]string{enforceQuotaParam: "True"}, want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			Expect(shouldEnforceQuota(test.params)).To(Equal(test.want))
 		})
 	}
 }

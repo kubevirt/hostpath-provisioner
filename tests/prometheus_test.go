@@ -103,9 +103,8 @@ func TestPrometheusMetrics(t *testing.T) {
 	t.Run("HPP pool sharing path with OS", func(t *testing.T) {
 		promRulePoolShared := "0"
 		backingStorage := os.Getenv("KUBEVIRT_STORAGE")
-		// Our only CI setup that avoids sharing path with OS
-		// is a backing rook-ceph-block PVC of the HPP storage pool
-		shared := backingStorage != "rook-ceph-default" || (hppCrType != "storagepool-pvc-template" && !isNFSOverlay)
+		// Ceph PVC pools use a separate filesystem, including the mixed quota pools.
+		shared := backingStorage != "rook-ceph-default" || (hppCrType != "storagepool-pvc-template" && hppCrType != "quota" && !isNFSOverlay)
 		if shared {
 			promRulePoolShared = "1"
 		}
@@ -144,7 +143,7 @@ func TestPrometheusAlerts(t *testing.T) {
 	})
 
 	t.Run("HPPNotReady", func(t *testing.T) {
-		updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
+		updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
 			hpp.Spec.Workload.NodeSelector = map[string]string{"non-existing": "label"}
 		})
 
@@ -152,7 +151,7 @@ func TestPrometheusAlerts(t *testing.T) {
 
 		testPrometheusAlert("HPPNotReady", token, t)
 
-		updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
+		updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
 			hpp.Spec = *oldSpec
 		})
 
@@ -162,7 +161,8 @@ func TestPrometheusAlerts(t *testing.T) {
 	t.Run("HPPSharingPoolPathWithOS", func(t *testing.T) {
 		backingStorage := os.Getenv("KUBEVIRT_STORAGE")
 		hppCrType := os.Getenv("HPP_CR_TYPE")
-		if (backingStorage == "rook-ceph-default" && hppCrType == "storagepool-pvc-template") || hppCrType == "overlay-csi" {
+		// Quota pools live on Ceph PVCs, so an OS-sharing alert is not expected.
+		if (backingStorage == "rook-ceph-default" && (hppCrType == "storagepool-pvc-template" || hppCrType == "quota")) || hppCrType == "overlay-csi" {
 			t.Skip("HPP pool is not shared with OS in this CI config")
 		}
 
@@ -170,7 +170,7 @@ func TestPrometheusAlerts(t *testing.T) {
 	})
 
 	_ = scaleOperatorUp(k8sClient)
-	updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
+	updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisionerv1.HostPathProvisioner) {
 		hpp.Spec = *oldSpec
 	})
 }

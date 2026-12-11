@@ -18,6 +18,7 @@ package hostpath
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/golang/protobuf/ptypes/wrappers"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"kubevirt.io/hostpath-provisioner/pkg/monitoring/metrics"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -110,6 +112,35 @@ func (hpc *hostPathController) validateCreateVolumeRequestTopology(req *csi.Crea
 	return nil
 }
 
+func EnforceQuota(volPath, volID string, capacityBytes, poolCapacity int64) error {
+	// A pool on the OS/root filesystem cannot safely be remounted with the
+	// project-quota mount flags. Leave it unmodified and warn instead of
+	// changing quota settings for the node's shared filesystem.
+	klog.V(3).Info("Attempting to enforce quota")
+	poolPath := filepath.Dir(volPath)
+	if poolOnRootDisk(poolPath) {
+		klog.Warningf("skipping quota for volume %s: pool %s is on the root disk", volID, poolPath)
+		return nil
+	}
+
+	id, err := assignProjectID(volPath, volID, capacityBytes, poolCapacity)
+	if err != nil {
+		return err
+	}
+
+	// Confirm the directory kept its project ID before reporting success.
+	actualID, err := getProjectID(volPath)
+	if err != nil {
+		return fmt.Errorf("failed to verify project ID for volume %s: %w", volID, err)
+	}
+	if actualID != id {
+		return fmt.Errorf("failed to verify project ID for volume %s: got %d, expected %d", volID, actualID, id)
+	}
+
+	metrics.SetHPPVolQuotaBytes(volID, capacityBytes)
+	return nil
+}
+
 func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (resp *csi.CreateVolumeResponse, finalErr error) {
 	if req != nil {
 		klog.V(3).Infof("Create Volume Request: %+v", req)
@@ -124,12 +155,29 @@ func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.Create
 	}
 
 	storagePoolName := getStoragePoolNameFromMap(req.GetParameters())
-	if _, ok := hpc.cfg.StoragePoolInfo[storagePoolName]; !ok {
+	poolInfo, ok := hpc.cfg.StoragePoolInfo[storagePoolName]
+	if !ok {
 		return nil, fmt.Errorf("unable to locate path for storage pool %s", storagePoolName)
 	}
-	capacity, err := hpc.getVolumeDirCapacity(hpc.cfg.StoragePoolInfo[storagePoolName].Path)
+	hppDirPath := poolInfo.Path
+	volPath := filepath.Join(hppDirPath, req.GetName())
+	capacity, err := hpc.getVolumeDirCapacity(hppDirPath)
 	if err != nil {
 		return nil, err
+	}
+	// capacity is the pool's filesystem capacity and is used only for quota
+	// admission. Report the requested PVC capacity in the CSI response.
+	requestedCapacity := req.GetCapacityRange().GetRequiredBytes()
+	// use limit if capacity request is 0
+	limitRequested := req.GetCapacityRange().GetLimitBytes()
+	if requestedCapacity == 0 {
+		// With no required capacity, retain the existing behavior of allocating
+		// the available pool capacity.
+		if limitRequested == 0 {
+			requestedCapacity = capacity
+		} else {
+			requestedCapacity = limitRequested
+		}
 	}
 	topologies := []*csi.Topology{}
 
@@ -138,13 +186,28 @@ func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.Create
 		topologies = append(topologies, &csi.Topology{Segments: map[string]string{TopologyKeyNode: hpc.cfg.NodeID}})
 	}
 
-	if exists, err := checkPathExist(filepath.Join(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName())); err != nil {
+	createdVolume := false
+	if exists, err := checkPathExist(volPath); err != nil {
 		return nil, err
 	} else if !exists {
-		if err := CreateVolumeDirectory(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName()); err != nil {
+		if err := CreateVolumeDirectory(hppDirPath, req.GetName()); err != nil {
 			return nil, fmt.Errorf("failed to create volume %v: %w", req.GetName(), err)
 		}
-		klog.V(4).Infof("created volume %s at path %s", req.GetName(), filepath.Join(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName()))
+		klog.V(4).Infof("created volume %s at path %s", req.GetName(), filepath.Join(hppDirPath, req.GetName()))
+		createdVolume = true
+	}
+
+	// Retry quota setup even when an earlier attempt already created the directory.
+	if shouldEnforceQuota(req.GetParameters()) {
+		if err := EnforceQuota(volPath, req.GetName(), requestedCapacity, capacity); err != nil {
+			// Only remove a directory created by this attempt; existing data must survive retries.
+			if createdVolume {
+				if cleanupErr := DeleteVolume(hppDirPath, req.GetName()); cleanupErr != nil {
+					return nil, errors.Join(err, fmt.Errorf("failed to clean up volume %s after quota failure: %w", req.GetName(), cleanupErr))
+				}
+			}
+			return nil, err
+		}
 	}
 
 	if req.GetVolumeContentSource() != nil {
@@ -152,11 +215,30 @@ func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.Create
 		switch source.Type.(type) {
 		case *csi.VolumeContentSource_Snapshot:
 			if snapshot := source.GetSnapshot(); snapshot != nil {
-				if err := hpc.restoreFromSnapshot(snapshot.GetSnapshotId(), storagePoolName, req.GetName()); err != nil {
-					if err := DeleteVolume(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName()); err != nil {
-						return nil, fmt.Errorf("failed to delete restore %v: %w", req.GetName(), err)
+				var projectID uint32
+				if shouldEnforceQuota(req.GetParameters()) && !poolOnRootDisk(hppDirPath) {
+					// Keep the ID allocated to this PVC before copying snapshot contents.
+					projectID, err = getProjectID(volPath)
+					if err != nil {
+						return nil, fmt.Errorf("failed to read destination project ID: %w", err)
 					}
-					return nil, err
+				}
+				restoreErr := hpc.restoreFromSnapshot(snapshot.GetSnapshotId(), storagePoolName, req.GetName())
+				if restoreErr == nil && projectID != 0 {
+					restoreErr = setRestoredProjectID(volPath, projectID)
+				}
+				if restoreErr != nil {
+					// Cleanup must never clear a source project copied onto the root directory.
+					if projectID != 0 {
+						if err := setProjectID(volPath, projectID); err != nil {
+							return nil, errors.Join(restoreErr, fmt.Errorf("failed to restore destination project ID before cleanup; leaving volume for retry: %w", err))
+						}
+					}
+					cleanupErr := DeleteVolume(hppDirPath, req.GetName())
+					if cleanupErr != nil {
+						return nil, errors.Join(restoreErr, fmt.Errorf("failed to delete restored volume %s: %w", req.GetName(), cleanupErr))
+					}
+					return nil, restoreErr
 				}
 			}
 		}
@@ -164,7 +246,7 @@ func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.Create
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
 			VolumeId:           req.Name,
-			CapacityBytes:      capacity,
+			CapacityBytes:      requestedCapacity,
 			VolumeContext:      req.GetParameters(),
 			ContentSource:      req.GetVolumeContentSource(),
 			AccessibleTopology: topologies,
@@ -271,13 +353,20 @@ func (hpc *hostPathController) GetCapacity(ctx context.Context, req *csi.GetCapa
 	if _, ok := hpc.cfg.StoragePoolInfo[storagePoolName]; !ok {
 		return nil, fmt.Errorf("unable to locate path for storage pool %s", storagePoolName)
 	}
-	available, capacity, _, _, _, _, err := getPVStatsFunc(hpc.cfg.StoragePoolInfo[storagePoolName].Path)
+	reserveQuota := shouldEnforceQuota(req.GetParameters())
+	available, capacity, _, _, _, _, err := getPoolStats(hpc.cfg.StoragePoolInfo[storagePoolName].Path, reserveQuota)
 	if err != nil {
 		return nil, err
 	}
+	maximumVolumeSize := capacity
+	if reserveQuota {
+		// The largest new volume is limited by unreserved pool capacity.
+		maximumVolumeSize = available
+	}
 	return &csi.GetCapacityResponse{
+		// Advertise space still available for new volumes, after quota reservations.
 		AvailableCapacity: available,
-		MaximumVolumeSize: &wrappers.Int64Value{Value: capacity},
+		MaximumVolumeSize: &wrappers.Int64Value{Value: maximumVolumeSize},
 		MinimumVolumeSize: &wrappers.Int64Value{Value: 0},
 	}, nil
 }

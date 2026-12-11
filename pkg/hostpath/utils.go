@@ -37,6 +37,7 @@ const (
 	// The storagePool field name in the storage class arguments.
 	storagePoolName       = "storagePool"
 	legacyStoragePoolName = "legacy"
+	enforceQuotaParam     = "enforceQuota"
 )
 
 var (
@@ -59,6 +60,16 @@ type StoragePoolInfo struct {
 	SnapshotPath     *string               `json:"snapshotPath,omitempty"`
 	SnapshotProvider *SnapshotProviderType `json:"snapshotProvider,omitempty"`
 	Shared           bool                  `json:"shared"`
+}
+
+// shouldEnforceQuota reports whether this volume gets a project quota.
+// Quota enforcement is opt-in for both persistent and ephemeral volumes:
+// only enforceQuota=true enables it.
+func shouldEnforceQuota(params map[string]string) bool {
+	if value, ok := params[enforceQuotaParam]; ok {
+		return value == "true"
+	}
+	return false
 }
 
 // roundDownCapacityPretty Round down the capacity to an easy to read value. Blatantly stolen from here: https://github.com/kubernetes-incubator/external-storage/blob/master/local-volume/provisioner/pkg/discovery/discovery.go#L339
@@ -93,6 +104,7 @@ func createVolumeDirectoryFunc(base, volID string) error {
 	if err != nil {
 		return err
 	}
+
 	klog.V(4).Infof("adding hostpath volume: %s", volID)
 	return nil
 }
@@ -104,9 +116,33 @@ func DeleteVolume(base, volID string) error {
 	klog.V(4).Infof("starting to delete hostpath volume: %s", volID)
 
 	path := filepath.Join(base, volID)
-	if err := os.RemoveAll(path); err != nil && !os.IsNotExist(err) {
-		return err
+	poolPath := filepath.Dir(path)
+	poolLock := storagePoolLock(poolPath)
+	poolLock.Lock()
+	defer poolLock.Unlock()
+
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to inspect volume %s before deletion: %w", volID, err)
 	}
+	if err == nil && !info.IsDir() {
+		return fmt.Errorf("refusing to delete volume %s: %s is not a directory", volID, path)
+	}
+	if err == nil {
+		id, err := projectIDForDeletion(path)
+		if err != nil {
+			return fmt.Errorf("failed to read volume %s project ID before deletion: %w", volID, err)
+		}
+		if id != 0 {
+			err = deleteQuotaVolume(path, poolPath, id)
+		} else {
+			err = os.RemoveAll(path)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to remove volume directory %s: %w", path, err)
+		}
+	}
+	metrics.DeleteHPPVolumeMetrics(volID)
 	klog.V(4).Infof("deleted hostpath volume: %s", volID)
 	return nil
 }
@@ -145,6 +181,8 @@ func checkPathExistFunc(path string) (bool, error) {
 }
 
 func getStoragePoolNameFromMap(params map[string]string) string {
+	// Storage pool selection is independent of quota enforcement. The latter is
+	// handled by shouldEnforceQuota using the same StorageClass parameters map.
 	if _, ok := params[storagePoolName]; ok {
 		return params[storagePoolName]
 	}

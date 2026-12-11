@@ -18,9 +18,11 @@ package hostpath
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -91,6 +93,60 @@ func Test_NodeGetVolumeStatsHealthy(t *testing.T) {
 	Expect(err).ToNot(HaveOccurred())
 	Expect(resp.VolumeCondition.Abnormal).To(BeFalse())
 	Expect(resp.Usage[0].Available).To(BeNumerically(">", 0))
+}
+
+func TestNodeGetVolumeStatsReportsProjectQuota(t *testing.T) {
+	RegisterTestingT(t)
+
+	pool, err := os.MkdirTemp("", "hpp-pool")
+	Expect(err).ToNot(HaveOccurred())
+	defer os.RemoveAll(pool)
+	Expect(os.Mkdir(filepath.Join(pool, "pvc-123"), 0755)).To(Succeed())
+
+	oldStats := getPVStatsFunc
+	oldQuotaStats := ProjectQuotaStatsFunc
+	oldRootDisk := poolOnRootDisk
+	defer func() {
+		getPVStatsFunc = oldStats
+		ProjectQuotaStatsFunc = oldQuotaStats
+		poolOnRootDisk = oldRootDisk
+	}()
+	getPVStatsFunc = func(string) (int64, int64, int64, int64, int64, int64, error) {
+		return 900, 1000, 100, 10, 8, 2, nil
+	}
+	poolOnRootDisk = func(string) bool { return false }
+	ProjectQuotaStatsFunc = func(path string) (int64, int64, error) {
+		Expect(path).To(Equal(filepath.Join(pool, "pvc-123")))
+		return 200, 500, nil
+	}
+
+	nodeServer := NewHostPathNode(&Config{
+		NodeID:  testNode,
+		Mounter: mount.NewFakeMounter([]mount.MountPoint{}),
+		StoragePoolInfo: map[string]StoragePoolInfo{
+			"quota-pool": {Name: "quota-pool", Path: pool},
+		},
+	})
+
+	resp, err := nodeServer.NodeGetVolumeStats(context.TODO(), &csi.NodeGetVolumeStatsRequest{
+		VolumeId:   "pvc-123",
+		VolumePath: pool,
+	})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(resp.Usage[0].Total).To(Equal(int64(500)))
+	Expect(resp.Usage[0].Used).To(Equal(int64(200)))
+	Expect(resp.Usage[0].Available).To(Equal(int64(300)))
+
+	// The sanity mock returns no quota, so the normal filesystem stats must be kept.
+	ProjectQuotaStatsFunc = func(string) (int64, int64, error) { return 0, 0, nil }
+	resp, err = nodeServer.NodeGetVolumeStats(context.TODO(), &csi.NodeGetVolumeStatsRequest{
+		VolumeId:   "pvc-123",
+		VolumePath: pool,
+	})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(resp.Usage[0].Total).To(Equal(int64(1000)))
+	Expect(resp.Usage[0].Used).To(Equal(int64(100)))
+	Expect(resp.Usage[0].Available).To(Equal(int64(900)))
 }
 
 func Test_NodeGetVolumeStatsUnhealthy(t *testing.T) {
@@ -428,10 +484,19 @@ func Test_NodePublishVolumeEphemeral(t *testing.T) {
 	nodeServer.cfg.StoragePoolInfo[legacyStoragePoolName] = StoragePoolInfo{
 		Path: tempDir,
 	}
+	origQuota := applyVolumeQuota
+	applyVolumeQuota = func(volPath, volID string, capacityBytes, poolCapacity int64) error {
+		return nil
+	}
+	defer func() { applyVolumeQuota = origQuota }()
+	origRoot := poolOnRootDisk
+	poolOnRootDisk = func(string) bool { return false }
+	defer func() { poolOnRootDisk = origRoot }()
 	_, err = nodeServer.NodePublishVolume(context.TODO(), &csi.NodePublishVolumeRequest{
 		VolumeId: "csi-abcd",
 		VolumeContext: map[string]string{
 			ephemeralContextKey: "true",
+			ephemeralSizeKey:    "1Gi",
 		},
 		TargetPath: filepath.Join(tempDir, validVolId),
 		VolumeCapability: &csi.VolumeCapability{
@@ -558,4 +623,71 @@ func createNodeServer(nodeId string) *hostPathNode {
 		Mounter: mount.NewFakeMounter([]mount.MountPoint{}),
 	}
 	return NewHostPathNode(&config)
+}
+
+// Override only Mount so publishing can fail without performing a real bind mount.
+type publishFailureMounter struct {
+	mount.Interface
+	fail func(string) error
+}
+
+func (m publishFailureMounter) Mount(source, _, _ string, _ []string) error {
+	return m.fail(source)
+}
+
+// Both publish failure paths must clean up through DeleteVolume and report cleanup failures.
+func TestEphemeralPublishFailureCleanup(t *testing.T) {
+	for _, stage := range []string{"quota", "mount"} {
+		for _, cleanupFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cleanupFails=%t", stage, cleanupFails), func(t *testing.T) {
+				pool := t.TempDir()
+				primary := status.Error(codes.ResourceExhausted, stage+" failed")
+				oldQuota, oldRoot, oldStats := applyVolumeQuota, poolOnRootDisk, getPVStatsFunc
+				t.Cleanup(func() { applyVolumeQuota, poolOnRootDisk, getPVStatsFunc = oldQuota, oldRoot, oldStats })
+				poolOnRootDisk = func(string) bool { return false }
+				getPVStatsFunc = func(string) (int64, int64, int64, int64, int64, int64, error) {
+					return 100 << 20, 100 << 20, 0, 0, 0, 0, nil
+				}
+				fail := func(path string) error {
+					if cleanupFails {
+						// A non-directory makes shared cleanup fail without needing special permissions.
+						if err := os.Remove(path); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(path, nil, 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return primary
+				}
+				applyVolumeQuota = func(path, _ string, _, _ int64) error {
+					if stage == "quota" {
+						return fail(path)
+					}
+					return nil
+				}
+				node := NewHostPathNode(&Config{
+					DefaultStoragePoolName: legacyStoragePoolName,
+					StoragePoolInfo:        map[string]StoragePoolInfo{legacyStoragePoolName: {Path: pool}},
+					Mounter:                publishFailureMounter{Interface: mount.NewFakeMounter(nil), fail: fail},
+				})
+				request := &csi.NodePublishVolumeRequest{
+					VolumeId:         "csi-failure",
+					VolumeContext:    map[string]string{ephemeralContextKey: "true", enforceQuotaParam: "true", ephemeralSizeKey: "1Mi"},
+					VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
+				}
+				err := node.mountVolume(filepath.Join(pool, "missing-target"), request)
+				if !errors.Is(err, primary) {
+					t.Fatalf("original failure was lost: %v", err)
+				}
+				if cleanupFails {
+					if !strings.Contains(err.Error(), "failed to clean up ephemeral volume") || !strings.Contains(err.Error(), "not a directory") {
+						t.Fatalf("cleanup failure was lost: %v", err)
+					}
+				} else if _, err := os.Stat(filepath.Join(pool, request.VolumeId)); !os.IsNotExist(err) {
+					t.Fatalf("ephemeral directory was not removed: %v", err)
+				}
+			})
+		}
+	}
 }

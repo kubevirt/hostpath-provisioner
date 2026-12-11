@@ -377,7 +377,7 @@ func TestNodeSelector(t *testing.T) {
 
 	origWorkload := cr.Spec.Workload.DeepCopy()
 	defer func() {
-		updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisioner.HostPathProvisioner) {
+		updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisioner.HostPathProvisioner) {
 			hpp.Spec.Workload = *origWorkload.DeepCopy()
 		})
 
@@ -397,7 +397,7 @@ func TestNodeSelector(t *testing.T) {
 		}, 270*time.Second, 1*time.Second).Should(BeTrue())
 	}()
 
-	updateHPPWithRetry(hppClient, "hostpath-provisioner", func(hpp *hostpathprovisioner.HostPathProvisioner) {
+	updateHPPWithRetry(t, hppClient, "hostpath-provisioner", func(hpp *hostpathprovisioner.HostPathProvisioner) {
 		hpp.Spec.Workload = hostpathprovisioner.NodePlacement{
 			NodeSelector: nodeSelectorTestValue,
 			Affinity:     affinityTestValue,

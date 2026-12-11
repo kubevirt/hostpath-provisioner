@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -192,7 +193,7 @@ func Test_CreateVolumeValidDoesNotExist(t *testing.T) {
 	_, err = os.Stat(filepath.Join(tempDir, "testname"))
 	Expect(err).ToNot(HaveOccurred())
 	Expect(resp.Volume.VolumeId).To(Equal("testname"))
-	Expect(resp.Volume.CapacityBytes).To(Equal(int64(1000)))
+	Expect(resp.Volume.CapacityBytes).To(Equal(int64(500)))
 	Expect(resp.Volume.VolumeContext).To(BeNil())
 	Expect(resp.Volume.ContentSource).To(BeNil())
 	Expect(len(resp.Volume.AccessibleTopology)).To(Equal(1))
@@ -204,7 +205,7 @@ func Test_CreateVolumeValidDoesNotExist(t *testing.T) {
 	_, err = os.Stat(filepath.Join(tempDir, "testname"))
 	Expect(err).ToNot(HaveOccurred())
 	Expect(resp.Volume.VolumeId).To(Equal("testname"))
-	Expect(resp.Volume.CapacityBytes).To(Equal(int64(1000)))
+	Expect(resp.Volume.CapacityBytes).To(Equal(int64(500)))
 	Expect(resp.Volume.VolumeContext).To(BeNil())
 	Expect(resp.Volume.ContentSource).To(BeNil())
 	Expect(len(resp.Volume.AccessibleTopology)).To(Equal(1))
@@ -351,10 +352,13 @@ func Test_DeleteVolumeRequest(t *testing.T) {
 
 func Test_DeleteVolumeRequestInvalidPath(t *testing.T) {
 	RegisterTestingT(t)
-	controller := createControllerServer("/dev")
+	// Use an invalid pool path in a temporary directory instead of host devices.
+	poolPath := filepath.Join(t.TempDir(), "not-a-directory")
+	Expect(os.WriteFile(poolPath, nil, 0600)).To(Succeed())
+	controller := createControllerServer(poolPath)
 
 	_, err := controller.DeleteVolume(context.TODO(), &csi.DeleteVolumeRequest{
-		VolumeId: "net",
+		VolumeId: "volume",
 	})
 	Expect(err).To(HaveOccurred())
 }
@@ -1315,7 +1319,8 @@ func Test_ControllerExpandVolume(t *testing.T) {
 
 func createTestRequest() *csi.CreateVolumeRequest {
 	return &csi.CreateVolumeRequest{
-		Name: "testname",
+		Name:          "testname",
+		CapacityRange: &csi.CapacityRange{RequiredBytes: 500},
 		VolumeCapabilities: []*csi.VolumeCapability{
 			{
 				AccessType: &csi.VolumeCapability_Mount{
@@ -1360,6 +1365,7 @@ func createControllerServer(dataDir string) *hostPathController {
 type mockSnapshotprovider struct {
 	snapshots     []csi.Snapshot
 	sourceVolumes []string
+	restore       func(string, string) error
 }
 
 func (m *mockSnapshotprovider) Initialize() error {
@@ -1424,5 +1430,29 @@ func (m *mockSnapshotprovider) DeleteSnapshot(snapshotId string) error {
 }
 
 func (m *mockSnapshotprovider) RestoreSnapshot(snapshotId, targetPath string) error {
+	if m.restore != nil {
+		return m.restore(snapshotId, targetPath)
+	}
 	return nil
+}
+
+// A failed restore must report both the copy error and any cleanup failure.
+func TestSnapshotRestoreCleanupError(t *testing.T) {
+	controller := createControllerServer(t.TempDir())
+	cause := errors.New("snapshot copy failed")
+	controller.snapshotproviders[legacyStoragePoolName] = &mockSnapshotprovider{restore: func(_, path string) error {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return cause
+	}}
+	req := createTestRequest()
+	req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot"}}}
+	_, err := controller.CreateVolume(context.Background(), req)
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "failed to delete restored volume") {
+		t.Fatalf("restore or cleanup failure was lost: %v", err)
+	}
 }
