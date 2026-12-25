@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -172,8 +173,12 @@ func isEphemeralVolumeRequest(req *csi.NodePublishVolumeRequest) bool {
 	return req.GetVolumeContext()[ephemeralContextKey] == "true"
 }
 
+// kubelet names CSI ephemeral volumes "csi-" followed by a SHA-256 hash. Matching only the prefix
+// would delete the data of a static persistent volume with a handle such as "csi-data".
+var ephemeralVolumeIdRegexp = regexp.MustCompile(`^csi-[0-9a-f]{64}$`)
+
 func isEphemeralVolumeId(volumeId string) bool {
-	return strings.HasPrefix(volumeId, "csi")
+	return ephemeralVolumeIdRegexp.MatchString(volumeId)
 }
 
 func (hpn *hostPathNode) getEphemeralVolumePath(storagePoolName, volumeId string) string {

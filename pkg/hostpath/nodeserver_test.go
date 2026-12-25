@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -416,6 +417,7 @@ func Test_NodePublishVolumeValidMountPoint(t *testing.T) {
 }
 
 func Test_NodePublishVolumeEphemeral(t *testing.T) {
+	ephemeralId := "csi-" + strings.Repeat("ab", 32)
 	RegisterTestingT(t)
 	tempDir, err := os.MkdirTemp(os.TempDir(), "")
 	Expect(err).ToNot(HaveOccurred())
@@ -429,7 +431,7 @@ func Test_NodePublishVolumeEphemeral(t *testing.T) {
 		Path: tempDir,
 	}
 	_, err = nodeServer.NodePublishVolume(context.TODO(), &csi.NodePublishVolumeRequest{
-		VolumeId: "csi-abcd",
+		VolumeId: ephemeralId,
 		VolumeContext: map[string]string{
 			ephemeralContextKey: "true",
 		},
@@ -443,34 +445,34 @@ func Test_NodePublishVolumeEphemeral(t *testing.T) {
 		},
 	})
 	Expect(err).ToNot(HaveOccurred())
-	info, err := os.Stat(filepath.Join(tempDir, "csi-abcd"))
+	info, err := os.Stat(filepath.Join(tempDir, ephemeralId))
 	Expect(err).ToNot(HaveOccurred())
 	Expect(info.IsDir()).To(BeTrue())
 	Expect(len(fakeMounter.GetLog())).To(Equal(1))
 	mountAction := fakeMounter.GetLog()[0]
 	Expect(mountAction.Action).To(Equal(mount.FakeActionMount))
 	Expect(mountAction.Target).To(Equal(filepath.Join(tempDir, validVolId)))
-	Expect(mountAction.Source).To(Equal(filepath.Join(tempDir, "csi-abcd")))
+	Expect(mountAction.Source).To(Equal(filepath.Join(tempDir, ephemeralId)))
 	Expect(mountAction.FSType).To(Equal("ext4"))
 	Expect(len(fakeMounter.MountPoints)).To(Equal(1))
 	mountPoint := fakeMounter.MountPoints[0]
 	Expect(mountPoint.Opts).To(ContainElement("bind"))
 	t.Log("Unpublish ephemeral")
 	_, err = nodeServer.NodeUnpublishVolume(context.TODO(), &csi.NodeUnpublishVolumeRequest{
-		VolumeId:   "csi-abcd",
+		VolumeId:   ephemeralId,
 		TargetPath: filepath.Join(tempDir, validVolId),
 	})
 	Expect(err).ToNot(HaveOccurred())
-	_, err = os.Stat(filepath.Join(tempDir, "csi-abcd"))
+	_, err = os.Stat(filepath.Join(tempDir, ephemeralId))
 	Expect(err).To(HaveOccurred())
 	Expect(os.IsNotExist(err)).To(BeTrue())
 	t.Log("Unpublish ephemeral again")
 	_, err = nodeServer.NodeUnpublishVolume(context.TODO(), &csi.NodeUnpublishVolumeRequest{
-		VolumeId:   "csi-abcd",
+		VolumeId:   ephemeralId,
 		TargetPath: filepath.Join(tempDir, validVolId),
 	})
 	Expect(err).ToNot(HaveOccurred())
-	_, err = os.Stat(filepath.Join(tempDir, "csi-abcd"))
+	_, err = os.Stat(filepath.Join(tempDir, ephemeralId))
 	Expect(err).To(HaveOccurred())
 	Expect(os.IsNotExist(err)).To(BeTrue())
 }
@@ -558,4 +560,12 @@ func createNodeServer(nodeId string) *hostPathNode {
 		Mounter: mount.NewFakeMounter([]mount.MountPoint{}),
 	}
 	return NewHostPathNode(&config)
+}
+
+func Test_isEphemeralVolumeId(t *testing.T) {
+	RegisterTestingT(t)
+	Expect(isEphemeralVolumeId("csi-" + strings.Repeat("0a", 32))).To(BeTrue())
+	for _, id := range []string{"csi-data", "csi", "csi-" + strings.Repeat("0a", 31), "pvc-1234"} {
+		Expect(isEphemeralVolumeId(id)).To(BeFalse(), id)
+	}
 }
