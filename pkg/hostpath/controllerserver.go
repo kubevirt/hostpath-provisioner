@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/golang/protobuf/ptypes/wrappers"
@@ -74,6 +75,9 @@ func (hpc *hostPathController) validateCreateVolumeRequest(req *csi.CreateVolume
 	if len(req.GetName()) == 0 {
 		return status.Error(codes.InvalidArgument, "name missing in request")
 	}
+	if err := validateVolumeName(req.GetName()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
 	caps := req.GetVolumeCapabilities()
 	if caps == nil {
 		return status.Error(codes.InvalidArgument, "volume capabilities missing in request")
@@ -89,6 +93,19 @@ func (hpc *hostPathController) validateCreateVolumeRequest(req *csi.CreateVolume
 
 	if !accessTypeMount {
 		return status.Error(codes.InvalidArgument, "must have mount access type")
+	}
+	return nil
+}
+
+// validateVolumeName ensures the name is a single path element. The volume
+// directory is created with filepath.Join(base, name), so a name containing a
+// path separator would create a directory outside the storage pool.
+func validateVolumeName(name string) error {
+	if name == "." || name == ".." || filepath.Base(name) != name {
+		return fmt.Errorf("invalid volume name %q: must be a single path element", name)
+	}
+	if strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("invalid volume name %q: must be a single path element", name)
 	}
 	return nil
 }
