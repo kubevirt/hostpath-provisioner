@@ -41,6 +41,10 @@ type hostPathController struct {
 	cfg               *Config
 	snapshotproviders map[string]SnapshotProvider
 	snapMutex         sync.Mutex
+	// restored maps the path of a volume to the ID of the snapshot it was restored
+	// from, or to "" while the copy is running. A copy can outlast the deadline of
+	// the CreateVolume call that started it, so a retry has to know that it finished.
+	restored sync.Map
 }
 
 func NewHostPathController(config *Config) *hostPathController {
@@ -141,6 +145,8 @@ func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.Create
 	if exists, err := checkPathExist(filepath.Join(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName())); err != nil {
 		return nil, err
 	} else if !exists {
+		// On a shared storage pool another node may have deleted the volume.
+		hpc.restored.Delete(filepath.Join(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName()))
 		if err := CreateVolumeDirectory(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName()); err != nil {
 			return nil, fmt.Errorf("failed to create volume %v: %w", req.GetName(), err)
 		}
@@ -152,6 +158,10 @@ func (hpc *hostPathController) CreateVolume(ctx context.Context, req *csi.Create
 		switch source.Type.(type) {
 		case *csi.VolumeContentSource_Snapshot:
 			if snapshot := source.GetSnapshot(); snapshot != nil {
+				// Keep the lock until a failed restore is deleted. Otherwise a retry that
+				// waits for the lock copies into the volume while it is being deleted.
+				hpc.snapMutex.Lock()
+				defer hpc.snapMutex.Unlock()
 				if err := hpc.restoreFromSnapshot(snapshot.GetSnapshotId(), storagePoolName, req.GetName()); err != nil {
 					if err := DeleteVolume(hpc.cfg.StoragePoolInfo[storagePoolName].Path, req.GetName()); err != nil {
 						return nil, fmt.Errorf("failed to delete restore %v: %w", req.GetName(), err)
@@ -209,7 +219,10 @@ func (hpc *hostPathController) DeleteVolume(ctx context.Context, req *csi.Delete
 		}
 	}
 	if volumePath != "" {
-		if err := DeleteVolume(filepath.Dir(volumePath), req.GetVolumeId()); err != nil {
+		err := DeleteVolume(filepath.Dir(volumePath), req.GetVolumeId())
+		// A failed delete can leave the volume incomplete, so forget the restore either way.
+		hpc.restored.Delete(volumePath)
+		if err != nil {
 			return nil, fmt.Errorf("failed to delete volume %s: %v", req.GetVolumeId(), err)
 		}
 		klog.V(4).Infof("volume %v successfully deleted", req.GetVolumeId())
@@ -575,15 +588,23 @@ func (hpc *hostPathController) ListSnapshots(ctx context.Context, req *csi.ListS
 	return snapshotRes, nil
 }
 
+// restoreFromSnapshot must be called with snapMutex held.
 func (hpc *hostPathController) restoreFromSnapshot(snapshotId, storagePoolName, targetVolume string) error {
-	hpc.snapMutex.Lock()
-	defer hpc.snapMutex.Unlock()
-
 	if _, ok := hpc.snapshotproviders[storagePoolName]; !ok {
 		return fmt.Errorf("unable to restore snapshot because unable to locate snapshot provider for storage pool %s", storagePoolName)
 	}
 	targetPath := filepath.Join(hpc.cfg.StoragePoolInfo[storagePoolName].Path, targetVolume)
-	return hpc.snapshotproviders[storagePoolName].RestoreSnapshot(snapshotId, targetPath)
+	if id, ok := hpc.restored.Load(targetPath); ok && id == snapshotId {
+		return nil
+	}
+	hpc.restored.Store(targetPath, "")
+	if err := hpc.snapshotproviders[storagePoolName].RestoreSnapshot(snapshotId, targetPath); err != nil {
+		hpc.restored.Delete(targetPath)
+		return err
+	}
+	// Does nothing if the volume was deleted during the copy.
+	hpc.restored.CompareAndSwap(targetPath, "", snapshotId)
+	return nil
 }
 
 func (hpc *hostPathController) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {

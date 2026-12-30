@@ -21,8 +21,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	. "github.com/onsi/gomega"
@@ -260,6 +262,149 @@ func TestReflink_CreateSnapshotRetriesInterruptedCopy(t *testing.T) {
 	Expect(err).ToNot(HaveOccurred())
 	Expect(entries).To(HaveLen(1))
 	Expect(entries[0].Name()).To(Equal("abandoned"))
+}
+
+func TestReflink_RestoreRetry(t *testing.T) {
+	const restoredVolume = "restored"
+	originalCopy := CopyReflinkFunc
+	defer func() { CopyReflinkFunc = originalCopy }()
+
+	// setup returns a function that creates controllers for the same storage pool,
+	// the path of the restored volume, and the number of copies made so far.
+	setup := func(t *testing.T) (func() *hostPathController, string, *int) {
+		RegisterTestingT(t)
+		CopyReflinkFunc = originalCopy
+		reflink := newTestReflink(t)
+		for snapshot, volume := range map[string]string{testSnapshot: testVolume, testSnapshot2: testVolume2} {
+			_, err := reflink.CreateSnapshot(snapshot, volume)
+			Expect(err).ToNot(HaveOccurred())
+		}
+		copies := 0
+		CopyReflinkFunc = func(src, dst string) error {
+			copies++
+			return originalCopy(src, dst)
+		}
+		return func() *hostPathController {
+			controller := createControllerServer(reflink.sourcePath)
+			controller.snapshotproviders[legacyStoragePoolName] = reflink
+			return controller
+		}, filepath.Join(reflink.sourcePath, restoredVolume), &copies
+	}
+	restore := func(controller *hostPathController, snapshotID string) error {
+		req := createTestRequest()
+		req.Name = restoredVolume
+		req.VolumeContentSource = &csi.VolumeContentSource{
+			Type: &csi.VolumeContentSource_Snapshot{
+				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapshotID},
+			},
+		}
+		_, err := controller.CreateVolume(context.TODO(), req)
+		return err
+	}
+	deleteVolume := func(controller *hostPathController) {
+		_, err := controller.DeleteVolume(context.TODO(), &csi.DeleteVolumeRequest{VolumeId: restoredVolume})
+		Expect(err).ToNot(HaveOccurred())
+	}
+	expectContent := func(path, content string) {
+		Expect(os.ReadFile(filepath.Join(path, "disk.img"))).To(BeEquivalentTo(content))
+	}
+
+	t.Run("finished restore is not copied again", func(t *testing.T) {
+		newController, path, copies := setup(t)
+		controller := newController()
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(*copies).To(Equal(1))
+		expectContent(path, testVolume)
+	})
+	t.Run("partial copy is replaced after a restart", func(t *testing.T) {
+		newController, path, copies := setup(t)
+		Expect(ensurePathExists(path)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(path, "disk.img"), []byte("vol"), 0644)).To(Succeed())
+		Expect(restore(newController(), testSnapshot)).To(Succeed())
+		Expect(*copies).To(Equal(1))
+		expectContent(path, testVolume)
+	})
+	t.Run("failed copy is retried", func(t *testing.T) {
+		newController, path, _ := setup(t)
+		controller := newController()
+		countedCopy := CopyReflinkFunc
+		CopyReflinkFunc = func(src, dst string) error {
+			Expect(os.WriteFile(filepath.Join(dst, "disk.img"), []byte("vol"), 0644)).To(Succeed())
+			return errors.New("copy interrupted")
+		}
+		Expect(restore(controller, testSnapshot)).To(MatchError("copy interrupted"))
+		Expect(path).ToNot(BeADirectory())
+		CopyReflinkFunc = countedCopy
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		expectContent(path, testVolume)
+	})
+	t.Run("failed copy is deleted before a waiting restore starts", func(t *testing.T) {
+		newController, path, _ := setup(t)
+		controller := newController()
+		deleted := make(chan bool, 1)
+		CopyReflinkFunc = func(src, dst string) error {
+			// Many files, so that deleting them takes a while.
+			for i := range 1000 {
+				Expect(os.WriteFile(filepath.Join(dst, strconv.Itoa(i)), nil, 0644)).To(Succeed())
+			}
+			go func() {
+				controller.snapMutex.Lock()
+				defer controller.snapMutex.Unlock()
+				_, err := os.Stat(path)
+				deleted <- os.IsNotExist(err)
+			}()
+			time.Sleep(10 * time.Millisecond) // let the goroutine wait for the lock
+			return errors.New("copy interrupted")
+		}
+		Expect(restore(controller, testSnapshot)).To(MatchError("copy interrupted"))
+		Expect(<-deleted).To(BeTrue())
+	})
+	t.Run("volume deleted after the copy", func(t *testing.T) {
+		newController, path, copies := setup(t)
+		controller := newController()
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		deleteVolume(controller)
+		// An existing directory alone must not count as a finished restore.
+		Expect(ensurePathExists(path)).To(Succeed())
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(*copies).To(Equal(2))
+		expectContent(path, testVolume)
+	})
+	t.Run("volume deleted during the copy", func(t *testing.T) {
+		newController, path, copies := setup(t)
+		controller := newController()
+		countedCopy := CopyReflinkFunc
+		CopyReflinkFunc = func(src, dst string) error {
+			CopyReflinkFunc = countedCopy
+			err := countedCopy(src, dst)
+			deleteVolume(controller)
+			// A new request creates the directory again and waits for this copy.
+			Expect(ensurePathExists(path)).To(Succeed())
+			return err
+		}
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(*copies).To(Equal(2))
+		expectContent(path, testVolume)
+	})
+	t.Run("volume deleted by another node", func(t *testing.T) {
+		newController, path, copies := setup(t)
+		controller := newController()
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		deleteVolume(newController())
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(*copies).To(Equal(2))
+		expectContent(path, testVolume)
+	})
+	t.Run("different snapshot is copied", func(t *testing.T) {
+		newController, path, copies := setup(t)
+		controller := newController()
+		Expect(restore(controller, testSnapshot)).To(Succeed())
+		Expect(restore(controller, testSnapshot2)).To(Succeed())
+		Expect(*copies).To(Equal(2))
+		expectContent(path, testVolume2)
+	})
 }
 
 func TestReflink_CreateSnapshotPublishRace(t *testing.T) {
