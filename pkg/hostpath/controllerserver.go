@@ -91,6 +91,11 @@ func (hpc *hostPathController) validateCreateVolumeRequest(req *csi.CreateVolume
 	if !accessTypeMount {
 		return status.Error(codes.InvalidArgument, "must have mount access type")
 	}
+	if snapshotSource := req.GetVolumeContentSource().GetSnapshot(); snapshotSource != nil {
+		if err := validatePathElement(snapshotSource.GetSnapshotId()); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
 	return nil
 }
 
