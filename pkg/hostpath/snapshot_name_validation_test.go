@@ -1,0 +1,53 @@
+/*
+Copyright 2021 The hostpath provisioner Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+package hostpath
+
+import (
+	"testing"
+
+	. "github.com/onsi/gomega"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+)
+
+func Test_validateCreateSnapshotRequest_RejectsPathElements(t *testing.T) {
+	RegisterTestingT(t)
+	controller := createControllerServer("")
+
+	t.Run("snapshot name escaping the snapshot directory", func(t *testing.T) {
+		err := controller.validateCreateSnapshotRequest(&csi.CreateSnapshotRequest{
+			Name:           "../escaped-snapshot",
+			SourceVolumeId: "volume-id",
+		})
+		Expect(err).To(HaveOccurred())
+	})
+
+	t.Run("source volume id escaping the pool", func(t *testing.T) {
+		err := controller.validateCreateSnapshotRequest(&csi.CreateSnapshotRequest{
+			Name:           "snapshot-id",
+			SourceVolumeId: "../escaped-volume",
+		})
+		Expect(err).To(HaveOccurred())
+	})
+
+	t.Run("valid request", func(t *testing.T) {
+		err := controller.validateCreateSnapshotRequest(&csi.CreateSnapshotRequest{
+			Name:           "snapshot-id",
+			SourceVolumeId: "volume-id",
+		})
+		Expect(err).ToNot(HaveOccurred())
+	})
+}

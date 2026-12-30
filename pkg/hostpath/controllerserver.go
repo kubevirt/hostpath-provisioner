@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/golang/protobuf/ptypes/wrappers"
@@ -89,6 +90,11 @@ func (hpc *hostPathController) validateCreateVolumeRequest(req *csi.CreateVolume
 
 	if !accessTypeMount {
 		return status.Error(codes.InvalidArgument, "must have mount access type")
+	}
+	if snapshotSource := req.GetVolumeContentSource().GetSnapshot(); snapshotSource != nil {
+		if err := validatePathElement(snapshotSource.GetSnapshotId()); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 	return nil
 }
@@ -431,6 +437,27 @@ func (hpc *hostPathController) validateCreateSnapshotRequest(req *csi.CreateSnap
 	}
 	if len(req.GetSourceVolumeId()) == 0 {
 		return status.Error(codes.InvalidArgument, "source volume id missing in snapshot request")
+	}
+	// The snapshot id and the source volume id are both joined into the
+	// snapshot directory path, so neither may escape it.
+	if err := validatePathElement(req.GetName()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validatePathElement(req.GetSourceVolumeId()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	return nil
+}
+
+// validatePathElement ensures the given id is a single path element. The
+// snapshot directory is built with filepath.Join(base, id), so an id
+// containing a path separator would resolve outside of it.
+func validatePathElement(id string) error {
+	if id == "." || id == ".." || filepath.Base(id) != id {
+		return fmt.Errorf("invalid id %q: must be a single path element", id)
+	}
+	if strings.ContainsAny(id, "/\\") || strings.ContainsRune(id, 0) {
+		return fmt.Errorf("invalid id %q: must be a single path element", id)
 	}
 	return nil
 }
