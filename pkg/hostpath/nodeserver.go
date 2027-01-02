@@ -45,6 +45,19 @@ func NewHostPathNode(config *Config) *hostPathNode {
 	}
 }
 
+// validatePathElement ensures the given id is a single path element. The volume
+// path is built with filepath.Join(storagePoolPath, id), so an id containing a
+// path separator would resolve outside the storage pool.
+func validatePathElement(id string) error {
+	if id == "." || id == ".." || filepath.Base(id) != id {
+		return fmt.Errorf("invalid id %q: must be a single path element", id)
+	}
+	if strings.ContainsAny(id, "/\\") || strings.ContainsRune(id, 0) {
+		return fmt.Errorf("invalid id %q: must be a single path element", id)
+	}
+	return nil
+}
+
 func (hpn *hostPathNode) validateRequestCapabilties(req *csi.NodePublishVolumeRequest) error {
 	if req == nil {
 		return status.Error(codes.InvalidArgument, "missing request")
@@ -52,6 +65,9 @@ func (hpn *hostPathNode) validateRequestCapabilties(req *csi.NodePublishVolumeRe
 	// Check ID and targetPath
 	if len(req.GetVolumeId()) == 0 {
 		return status.Error(codes.InvalidArgument, "volume ID not provided")
+	}
+	if err := validatePathElement(req.GetVolumeId()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	if req.GetTargetPath() == "" {
 		return status.Error(codes.InvalidArgument, "target path not provided")
